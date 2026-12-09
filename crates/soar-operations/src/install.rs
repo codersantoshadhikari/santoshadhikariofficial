@@ -10,7 +10,7 @@ use std::{
 };
 
 use minisign_verify::{PublicKey, Signature};
-use soar_config::utils::default_install_patterns;
+use soar_config::{config::Config, utils::default_install_patterns};
 use soar_core::{
     SoarResult,
     database::{
@@ -28,9 +28,12 @@ use soar_core::{
         url::UrlPackage,
     },
 };
-use soar_db::repository::{
-    core::{CoreRepository, SortDirection},
-    metadata::{MetadataRepository, narrow_by_pkg_id},
+use soar_db::{
+    models::types::FileStamp,
+    repository::{
+        core::{CoreRepository, SortDirection},
+        metadata::{MetadataRepository, narrow_by_pkg_id},
+    },
 };
 use soar_events::{InstallStage, SoarEvent, VerifyStage};
 use soar_package::integrate_package;
@@ -393,7 +396,7 @@ fn resolve_all_variants(
     for pkg in all_pkgs {
         let existing_install = installed_packages
             .iter()
-            .find(|ip| ip.pkg_name == pkg.pkg_name)
+            .find(|ip| ip.pkg_name == pkg.pkg_name && is_requested_version(ip, query))
             .cloned();
 
         if let Some(ref existing) = existing_install
@@ -409,6 +412,7 @@ fn resolve_all_variants(
             package: pkg,
             existing_install,
             pinned: query.version.is_some(),
+            keep_others: query.version.is_some(),
             profile: None,
             ..Default::default()
         });
@@ -499,7 +503,7 @@ fn resolve_by_pkg_id(
 
         let existing_install = installed_packages
             .iter()
-            .find(|ip| ip.pkg_name == pkg.pkg_name)
+            .find(|ip| ip.pkg_name == pkg.pkg_name && is_requested_version(ip, query))
             .cloned();
 
         if let Some(ref existing) = existing_install
@@ -513,6 +517,7 @@ fn resolve_by_pkg_id(
             package: pkg,
             existing_install,
             pinned: query.version.is_some(),
+            keep_others: query.version.is_some(),
             profile: None,
             ..Default::default()
         });
@@ -571,9 +576,9 @@ fn resolve_normal(
             let pkg = candidates.into_iter().next().unwrap();
             // Same name from another repository is a different package, so it
             // must not be mistaken for this one already being installed.
-            let installed_pkg = installed_packages
-                .iter()
-                .find(|ip| ip.is_installed && ip.repo_name == pkg.repo_name);
+            let installed_pkg = installed_packages.iter().find(|ip| {
+                ip.is_installed && ip.repo_name == pkg.repo_name && is_requested_version(ip, query)
+            });
 
             if let Some(installed) = installed_pkg
                 && !options.force
@@ -585,6 +590,10 @@ fn resolve_normal(
                 });
             }
 
+            // Resolved first: a snapshot is asked for by a version other than
+            // the one the metadata row carries.
+            let pkg = pkg.resolve(query.version.as_deref());
+
             let existing_install = installed_packages
                 .iter()
                 .find(|ip| {
@@ -594,12 +603,11 @@ fn resolve_normal(
                 })
                 .cloned();
 
-            let pkg = pkg.resolve(query.version.as_deref());
-
             Ok(ResolveResult::Resolved(vec![InstallTarget {
                 package: pkg,
                 existing_install,
                 pinned: query.version.is_some(),
+                keep_others: query.version.is_some(),
                 profile: None,
                 ..Default::default()
             }]))
@@ -611,6 +619,17 @@ fn resolve_normal(
             }))
         }
     }
+}
+
+/// Whether `installed` is what `query` asks for, as far as its version goes.
+///
+/// Naming a version asks for that version, so another installed version does
+/// not satisfy the request. Without one, any installed version does.
+fn is_requested_version(installed: &InstalledPackage, query: &PackageQuery) -> bool {
+    query
+        .version
+        .as_deref()
+        .is_none_or(|version| installed.version == version)
 }
 
 /// The newest version of each distinct package among `packages`.
@@ -801,7 +820,7 @@ pub async fn perform_installation(
                             notes: target.package.notes.clone(),
                         });
                     }
-                    let cleaned = remove_old_versions(&target.package, &db, false, ctx.config());
+                    let cleaned = clear_superseded(&target, &db, ctx.config());
                     if let Err(err) = cleaned {
                         warn!(error = %err, "could not remove the superseded version");
                     }
@@ -810,8 +829,7 @@ pub async fn perform_installation(
                     match err {
                         SoarError::Warning(msg) => {
                             warnings.lock().unwrap().push(msg);
-                            let cleaned =
-                                remove_old_versions(&target.package, &db, false, ctx.config());
+                            let cleaned = clear_superseded(&target, &db, ctx.config());
                             if let Err(err) = cleaned {
                                 warn!(error = %err, "could not remove the superseded version");
                             }
@@ -868,6 +886,77 @@ pub async fn perform_installation(
 /// enforced by checksum verification.
 fn source_skips_integrity_gate(pkg: &Package) -> bool {
     pkg.repo_name == "local" || pkg.ghcr_pkg.is_some()
+}
+
+/// Clears what a finished install of `target` replaces.
+///
+/// An install beside other versions replaces none of them, only an older
+/// record for its own directory.
+fn clear_superseded(
+    target: &InstallTarget,
+    db: &DieselDatabase,
+    config: &Config,
+) -> SoarResult<()> {
+    if !target.keep_others {
+        return remove_old_versions(&target.package, db, false, config);
+    }
+    let pkg = &target.package;
+    db.with_conn(|conn| {
+        CoreRepository::delete_replaced(
+            conn,
+            pkg.pkg_id.as_deref(),
+            pkg.pkg_family.as_deref(),
+            &pkg.pkg_name,
+            &pkg.repo_name,
+        )
+    })?;
+    Ok(())
+}
+
+/// Stamps the files a package runs from: its main binary and whatever its
+/// commands link to.
+///
+/// Self-updaters replace the file that is launched, so these are where an
+/// outside change shows. The rest of the tree is left out because packages
+/// write caches and logs next to themselves.
+///
+/// An env wrapper is soar's own, so the `bin/` file it runs is stamped in its
+/// place. A symlink is followed one hop at a time and every hop is stamped, so
+/// repointing any link in a chain shows, as does changing the file at its end.
+fn stamp_run_files(
+    install_dir: &Path,
+    real_bin: &Path,
+    symlinks: &[(PathBuf, PathBuf)],
+) -> Vec<FileStamp> {
+    let wrappers = install_dir.join(".wrappers");
+    let mut stamps: Vec<FileStamp> = Vec::new();
+    let mut push = |path: &Path| {
+        if let Ok(stamp) = FileStamp::of(path)
+            && !stamps.iter().any(|s| s.path == stamp.path)
+        {
+            stamps.push(stamp);
+        }
+    };
+    for path in std::iter::once(real_bin).chain(symlinks.iter().map(|(src, _)| src.as_path())) {
+        let path = match (path.strip_prefix(&wrappers), path.file_name()) {
+            (Ok(_), Some(name)) => install_dir.join("bin").join(name),
+            _ => path.to_path_buf(),
+        };
+        // Bounded the way the kernel bounds it, so a loop cannot hang here:
+        // 40 links followed, plus the file at the end of them.
+        let mut hop = path;
+        for _ in 0..=40 {
+            push(&hop);
+            let Ok(target) = fs::read_link(&hop) else {
+                break;
+            };
+            hop = match hop.parent() {
+                Some(dir) => dir.join(target),
+                None => target,
+            };
+        }
+    }
+    stamps
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1305,7 +1394,7 @@ async fn install_single_package(
         stage: InstallStage::RecordingDatabase,
     });
 
-    installer
+    let record_id = installer
         .record(
             unlinked,
             eff_portable,
@@ -1317,6 +1406,13 @@ async fn install_single_package(
         .await?;
 
     installer.run_post_install_hook()?;
+
+    // Taken after the hook, which is the last thing soar does to the files.
+    // An integrated file is the user's to replace, so it is not stamped.
+    if !target.integrate {
+        let stamps = stamp_run_files(&install_dir, &real_bin, &symlinks);
+        core_db.with_conn(|conn| CoreRepository::set_file_stamps(conn, record_id, &stamps))?;
+    }
 
     events.emit(SoarEvent::OperationComplete {
         op_id,
@@ -1410,6 +1506,87 @@ fn cleanup_sig_files(install_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_files_are_stamped_once_with_wrappers_and_links_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = fs::canonicalize(dir.path()).unwrap();
+        let wrappers = install.join(".wrappers");
+        fs::create_dir_all(&wrappers).unwrap();
+        fs::create_dir_all(install.join("bin")).unwrap();
+        fs::write(install.join("app"), b"bin").unwrap();
+        fs::write(install.join("bin/tool"), b"bin").unwrap();
+        fs::write(wrappers.join("tool"), b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("app", install.join("alias")).unwrap();
+
+        let bin = PathBuf::from("bin");
+        let symlinks = [
+            (install.join("app"), bin.join("app")),
+            (install.join("alias"), bin.join("alias")),
+            (wrappers.join("tool"), bin.join("tool")),
+        ];
+        let stamps = stamp_run_files(&install, &install.join("app"), &symlinks);
+
+        let paths: Vec<PathBuf> = stamps.iter().map(|s| PathBuf::from(&s.path)).collect();
+        assert_eq!(
+            paths,
+            [
+                install.join("app"),
+                install.join("alias"),
+                install.join("bin/tool")
+            ]
+        );
+    }
+
+    #[test]
+    fn every_link_in_a_chain_is_stamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = fs::canonicalize(dir.path()).unwrap();
+        fs::write(install.join("v1"), b"v1").unwrap();
+        fs::write(install.join("v2"), b"v2").unwrap();
+        std::os::unix::fs::symlink("v1", install.join("current")).unwrap();
+        std::os::unix::fs::symlink("current", install.join("app")).unwrap();
+
+        let stamps = stamp_run_files(&install, &install.join("app"), &[]);
+
+        let paths: Vec<PathBuf> = stamps.iter().map(|s| PathBuf::from(&s.path)).collect();
+        assert_eq!(
+            paths,
+            [
+                install.join("app"),
+                install.join("current"),
+                install.join("v1")
+            ]
+        );
+
+        // An updater that repoints only the middle link keeps `v1` around.
+        let next = install.join("current.new");
+        std::os::unix::fs::symlink("v2", &next).unwrap();
+        fs::rename(&next, install.join("current")).unwrap();
+        assert!(stamps.iter().any(FileStamp::is_stale));
+    }
+
+    #[test]
+    fn a_chain_of_forty_links_still_stamps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = fs::canonicalize(dir.path()).unwrap();
+        fs::write(install.join("file"), b"bin").unwrap();
+        let mut next = "file".to_string();
+        for i in 0..40 {
+            let link = format!("link{i}");
+            std::os::unix::fs::symlink(&next, install.join(&link)).unwrap();
+            next = link;
+        }
+
+        let stamps = stamp_run_files(&install, &install.join(&next), &[]);
+
+        assert_eq!(stamps.len(), 41);
+        assert!(
+            stamps
+                .iter()
+                .any(|s| Path::new(&s.path) == install.join("file"))
+        );
+    }
 
     fn pkg(repo_name: &str, ghcr: Option<&str>, bsum: Option<&str>) -> Package {
         Package {

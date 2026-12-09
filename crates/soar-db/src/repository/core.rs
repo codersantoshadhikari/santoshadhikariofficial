@@ -9,7 +9,7 @@ use diesel::{
 use crate::{
     models::{
         core::{NewPackage, NewPortablePackage, Package, PortablePackage},
-        types::PackageProvide,
+        types::{FileStamp, PackageProvide},
     },
     schema::core::{packages, portable_package},
 };
@@ -83,6 +83,7 @@ pub struct InstalledPackageWithPortable {
     pub portable_cache: Option<String>,
     pub download_url: Option<String>,
     pub update_info: Option<String>,
+    pub file_stamps: Option<Vec<FileStamp>>,
 }
 
 impl From<(Package, Option<PortablePackage>)> for InstalledPackageWithPortable {
@@ -113,6 +114,7 @@ impl From<(Package, Option<PortablePackage>)> for InstalledPackageWithPortable {
             portable_cache: portable.as_ref().and_then(|p| p.portable_cache.clone()),
             download_url: pkg.download_url,
             update_info: pkg.update_info,
+            file_stamps: pkg.file_stamps,
         }
     }
 }
@@ -351,57 +353,6 @@ impl CoreRepository {
         Ok(results.into_iter().map(Into::into).collect())
     }
 
-    /// Finds installed packages of the same name that are not this one.
-    ///
-    /// The same version under a different id and the same id at a different
-    /// version are both other packages, so neither condition alone may be
-    /// required: only the row matching on both is this package itself.
-    pub fn find_alternates(
-        conn: &mut SqliteConnection,
-        pkg_name: &str,
-        exclude_pkg_id: Option<&str>,
-        pkg_family: Option<&str>,
-        exclude_version: &str,
-    ) -> QueryResult<Vec<InstalledPackageWithPortable>> {
-        let mut query = packages::table
-            .left_join(portable_package::table)
-            .filter(packages::pkg_name.eq(pkg_name))
-            .into_boxed();
-        // Same family only, matching how old versions are found: another
-        // family sharing the name is a different package, not an alternate.
-        query = match pkg_family {
-            Some(family) => query.filter(packages::pkg_family.eq(family.to_string())),
-            None => query.filter(packages::pkg_family.is_null()),
-        };
-
-        // An id-less row differs from one that carries an id, and SQL answers
-        // `pkg_id != ?` with NULL rather than true in both directions, so
-        // neither case can be left to the comparison.
-        let others = match exclude_pkg_id {
-            Some(id) => {
-                query.filter(
-                    packages::pkg_id
-                        .is_null()
-                        .or(packages::pkg_id.ne(id.to_string()))
-                        .or(packages::version.ne(exclude_version)),
-                )
-            }
-            None => {
-                query.filter(
-                    packages::pkg_id
-                        .is_not_null()
-                        .or(packages::version.ne(exclude_version)),
-                )
-            }
-        };
-
-        let results: Vec<(Package, Option<PortablePackage>)> = others
-            .select((Package::as_select(), Option::<PortablePackage>::as_select()))
-            .load(conn)?;
-
-        Ok(results.into_iter().map(Into::into).collect())
-    }
-
     /// Finds an installed package by pkg_id and repo_name.
     pub fn find_by_pkg_id_and_repo(
         conn: &mut SqliteConnection,
@@ -506,21 +457,21 @@ impl CoreRepository {
             .execute(conn)
     }
 
-    /// Unlinks all packages with a given name except those matching pkg_id and version.
+    /// Unlinks every row named `pkg_name` except the given package version.
+    ///
+    /// Returns the install paths of the rows it unlinked, so the caller can
+    /// remove the links that still point into them.
     pub fn unlink_others(
         conn: &mut SqliteConnection,
         pkg_name: &str,
         keep_repo_name: &str,
         keep_pkg_id: Option<&str>,
         keep_pkg_family: Option<&str>,
-        keep_version: Option<&str>,
-    ) -> QueryResult<usize> {
+        keep_version: &str,
+    ) -> QueryResult<Vec<String>> {
         // The row to keep is identified in full. A SQL predicate cannot do it:
         // `pkg_id IS NULL` matches every id-less row, which now includes the
         // package being installed, so it would unlink itself.
-        //
-        // Switching between versions of one package passes no version, since
-        // there every other version is exactly what has to be unlinked.
         let stale = Self::rows_other_than(
             conn,
             pkg_name,
@@ -530,11 +481,15 @@ impl CoreRepository {
             keep_version,
         )?;
         if stale.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        diesel::update(packages::table.filter(packages::id.eq_any(stale)))
+        diesel::update(packages::table.filter(packages::id.eq_any(&stale)))
             .set(packages::unlinked.eq(true))
-            .execute(conn)
+            .execute(conn)?;
+        packages::table
+            .filter(packages::id.eq_any(stale))
+            .select(packages::installed_path)
+            .load(conn)
     }
 
     /// Ids of installed rows sharing `pkg_name` but not the given identity.
@@ -544,7 +499,7 @@ impl CoreRepository {
         keep_repo_name: &str,
         keep_pkg_id: Option<&str>,
         keep_pkg_family: Option<&str>,
-        keep_version: Option<&str>,
+        keep_version: &str,
     ) -> QueryResult<Vec<i32>> {
         let rows: Vec<IdentityRow> = packages::table
             .filter(packages::pkg_name.eq(pkg_name))
@@ -565,7 +520,7 @@ impl CoreRepository {
                 let same = repo_name == keep_repo_name
                     && pkg_id.as_deref() == keep_pkg_id
                     && pkg_family.as_deref() == keep_pkg_family
-                    && keep_version.is_none_or(|v| version == v);
+                    && version == keep_version;
                 !same
             })
             .map(|(id, ..)| id)
@@ -752,6 +707,44 @@ impl CoreRepository {
             .load(conn)
     }
 
+    /// Deletes older records that point at the newest record's directory.
+    ///
+    /// Reinstalling into the same directory replaces what is in it, so an
+    /// older record there describes files that are gone. Only the record is
+    /// removed: the directory is the newest install's.
+    pub fn delete_replaced(
+        conn: &mut SqliteConnection,
+        pkg_id: Option<&str>,
+        pkg_family: Option<&str>,
+        pkg_name: &str,
+        repo_name: &str,
+    ) -> QueryResult<usize> {
+        let latest: Option<(i32, String)> = packages::table
+            .filter(match_pkg_id(pkg_id))
+            .filter(match_pkg_family(pkg_family))
+            .filter(packages::pkg_name.eq(pkg_name))
+            .filter(packages::repo_name.eq(repo_name))
+            .order(packages::id.desc())
+            .select((packages::id, packages::installed_path))
+            .first(conn)
+            .optional()?;
+
+        let Some((latest_id, latest_path)) = latest else {
+            return Ok(0);
+        };
+
+        diesel::delete(
+            packages::table
+                .filter(match_pkg_id(pkg_id))
+                .filter(match_pkg_family(pkg_family))
+                .filter(packages::pkg_name.eq(pkg_name))
+                .filter(packages::repo_name.eq(repo_name))
+                .filter(packages::id.ne(latest_id))
+                .filter(packages::installed_path.eq(latest_path)),
+        )
+        .execute(conn)
+    }
+
     /// Deletes old package versions (all except the newest one).
     /// If `force` is true, deletes pinned packages too. Otherwise only unpinned packages.
     pub fn delete_old_packages(
@@ -826,6 +819,18 @@ impl CoreRepository {
             .execute(conn)
     }
 
+    /// Record the files an install runs from, as soar left them.
+    pub fn set_file_stamps(
+        conn: &mut SqliteConnection,
+        id: i32,
+        stamps: &[FileStamp],
+    ) -> QueryResult<usize> {
+        let stamps = serde_json::to_value(stamps).unwrap_or_default();
+        diesel::update(packages::table.filter(packages::id.eq(id)))
+            .set(packages::file_stamps.eq(stamps))
+            .execute(conn)
+    }
+
     /// Mark one installed row as the linked one, by its own id.
     ///
     /// Matching on a checksum cannot do this: two repositories shipping the
@@ -834,5 +839,68 @@ impl CoreRepository {
         diesel::update(packages::table.filter(packages::id.eq(id)))
             .set(packages::unlinked.eq(false))
             .execute(conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{connection::DbConnection, migration::DbType};
+
+    fn add(conn: &mut SqliteConnection, version: &str, path: &str) -> i32 {
+        CoreRepository::insert(
+            conn,
+            &NewPackage {
+                repo_name: "local",
+                pkg_name: "demo",
+                version,
+                installed_path: path,
+                installed_date: "2026-12-09 00:00:00",
+                profile: "default",
+                is_installed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn ids(conn: &mut SqliteConnection) -> Vec<i32> {
+        packages::table
+            .select(packages::id)
+            .order(packages::id.asc())
+            .load(conn)
+            .unwrap()
+    }
+
+    #[test]
+    fn unlinking_others_keeps_only_the_named_version() {
+        let mut db = DbConnection::open(":memory:", DbType::Core).unwrap();
+        let conn = db.conn();
+        add(conn, "1", "/packages/demo-1");
+        let kept = add(conn, "2", "/packages/demo-2");
+
+        let stale = CoreRepository::unlink_others(conn, "demo", "local", None, None, "2").unwrap();
+
+        assert_eq!(stale, ["/packages/demo-1"]);
+        let linked: Vec<i32> = packages::table
+            .filter(packages::unlinked.eq(false))
+            .select(packages::id)
+            .load(conn)
+            .unwrap();
+        assert_eq!(linked, [kept]);
+    }
+
+    #[test]
+    fn a_reinstall_replaces_the_record_for_its_directory() {
+        let mut db = DbConnection::open(":memory:", DbType::Core).unwrap();
+        let conn = db.conn();
+        let other = add(conn, "1", "/packages/demo-1");
+        add(conn, "2", "/packages/demo-2");
+        let latest = add(conn, "2", "/packages/demo-2");
+
+        let deleted = CoreRepository::delete_replaced(conn, None, None, "demo", "local").unwrap();
+
+        assert_eq!(deleted, 1);
+        assert_eq!(ids(conn), [other, latest]);
     }
 }

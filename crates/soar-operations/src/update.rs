@@ -143,12 +143,37 @@ pub async fn check_updates(
     Ok(updates)
 }
 
+/// Leaves a package alone once something other than soar has changed it.
+///
+/// That is most often the package updating itself, and replacing it could
+/// install an older build over a newer one.
+fn skip_modified(pkg: &InstalledPackage, ctx: &SoarContext) -> bool {
+    if !pkg.is_modified() {
+        return false;
+    }
+    warn!(
+        "{}: modified outside soar, not updating it; reinstall it to have soar manage it again",
+        pkg.pkg_name
+    );
+    ctx.events().emit(SoarEvent::UpdateCheck {
+        pkg_name: pkg.pkg_name.clone(),
+        status: UpdateCheckStatus::Skipped {
+            reason: "modified outside soar".into(),
+        },
+    });
+    true
+}
+
 fn check_repo_update(
     pkg: &InstalledPackage,
     metadata_mgr: &soar_core::database::connection::MetadataManager,
     diesel_db: &DieselDatabase,
     ctx: &SoarContext,
 ) -> SoarResult<Option<UpdateInfo>> {
+    if skip_modified(pkg, ctx) {
+        return Ok(None);
+    }
+
     let new_pkg: Option<Package> = metadata_mgr
         .query_repo(&pkg.repo_name, |conn| {
             MetadataRepository::find_newer_version(
@@ -220,6 +245,10 @@ fn check_local_update(
     resolved_packages: &[ResolvedPackage],
     ctx: &SoarContext,
 ) -> SoarResult<Option<UpdateInfo>> {
+    if skip_modified(pkg, ctx) {
+        return Ok(None);
+    }
+
     // A declaration that names a family only speaks for that family, so a
     // package of the same name from another one is not updated by it.
     let resolved = resolved_packages.iter().find(|r| {
@@ -378,6 +407,7 @@ fn check_local_update(
         package: updated_url_pkg.to_package(),
         existing_install: Some(pkg.clone()),
         pinned: resolved.pinned,
+        keep_others: false,
         profile: resolved.profile.clone(),
         portable: resolved.portable.as_ref().and_then(|p| p.path.clone()),
         portable_home: resolved.portable.as_ref().and_then(|p| p.home.clone()),
