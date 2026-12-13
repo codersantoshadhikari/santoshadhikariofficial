@@ -55,6 +55,9 @@ pub type InstalledPackage = Package;
 /// Type alias for new installed package (for clarity).
 pub type NewInstalledPackage<'a> = NewPackage<'a>;
 
+/// The id, installed path and profile of a record to remove.
+pub type OldPackage = (i32, String, String);
+
 /// Installed package with portable configuration joined.
 #[derive(Debug, Clone)]
 pub struct InstalledPackageWithPortable {
@@ -548,20 +551,23 @@ impl CoreRepository {
         diesel::delete(packages::table.filter(packages::id.eq(id))).execute(conn)
     }
 
-    /// Checks if a pending install (is_installed=false) exists for a specific package version.
-    /// Used to check if we can resume a partial install.
+    /// Checks if a pending install (is_installed=false) exists for a specific
+    /// package version in `installed_path`. Used to check if we can resume a
+    /// partial install.
     pub fn has_pending_install(
         conn: &mut SqliteConnection,
         pkg_id: Option<&str>,
         pkg_name: &str,
         repo_name: &str,
         version: &str,
+        installed_path: &str,
     ) -> QueryResult<bool> {
         let count: i64 = packages::table
             .filter(match_pkg_id(pkg_id))
             .filter(packages::pkg_name.eq(pkg_name))
             .filter(packages::repo_name.eq(repo_name))
             .filter(packages::version.eq(version))
+            .filter(packages::installed_path.eq(installed_path))
             .filter(packages::is_installed.eq(false))
             .count()
             .get_result(conn)?;
@@ -663,8 +669,9 @@ impl CoreRepository {
     }
 
     /// Gets old package versions (all except the newest one) for cleanup.
-    /// Returns the installed paths of packages to remove.
-    /// If `force` is true, includes pinned packages. Otherwise only unpinned packages.
+    /// Returns the installed path of the newest record, and the records of
+    /// packages to remove. If `force` is true, includes pinned packages.
+    /// Otherwise only unpinned packages.
     pub fn get_old_package_paths(
         conn: &mut SqliteConnection,
         pkg_id: Option<&str>,
@@ -672,7 +679,7 @@ impl CoreRepository {
         pkg_name: &str,
         repo_name: &str,
         force: bool,
-    ) -> QueryResult<Vec<(i32, String, String)>> {
+    ) -> QueryResult<(Option<String>, Vec<OldPackage>)> {
         let latest: Option<(i32, String)> = packages::table
             .filter(match_pkg_id(pkg_id))
             .filter(match_pkg_family(pkg_family))
@@ -684,7 +691,7 @@ impl CoreRepository {
             .optional()?;
 
         let Some((latest_id, latest_path)) = latest else {
-            return Ok(Vec::new());
+            return Ok((None, Vec::new()));
         };
 
         let query = packages::table
@@ -702,9 +709,10 @@ impl CoreRepository {
             query.filter(packages::pinned.eq(false))
         };
 
-        query
+        let old = query
             .select((packages::id, packages::installed_path, packages::profile))
-            .load(conn)
+            .load(conn)?;
+        Ok((Some(latest_path), old))
     }
 
     /// Deletes older records that point at the newest record's directory.

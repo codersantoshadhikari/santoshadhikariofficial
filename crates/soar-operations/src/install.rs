@@ -13,6 +13,7 @@ use minisign_verify::{PublicKey, Signature};
 use soar_config::{config::Config, utils::default_install_patterns};
 use soar_core::{
     SoarResult,
+    constants::INSTALL_MARKER_FILE,
     database::{
         connection::{DieselDatabase, MetadataManager},
         models::{InstalledPackage, Package},
@@ -40,7 +41,7 @@ use soar_package::integrate_package;
 use soar_utils::{
     hash::{calculate_checksum, hash_string},
     lock::FileLock,
-    path::is_safe_component,
+    path::{is_safe_component, is_same_path},
     pattern::apply_sig_variants,
     version::compare_versions,
 };
@@ -50,7 +51,9 @@ use tracing::{debug, trace, warn};
 use crate::{
     FailedInfo, InstallOptions, InstallReport, InstalledInfo, ResolveResult, SoarContext,
     progress::{create_progress_bridge, next_op_id},
-    utils::{has_desktop_integration, link_shared_files, mangle_package_symlinks},
+    utils::{
+        has_desktop_integration, link_shared_files, mangle_package_symlinks, remove_stale_links,
+    },
 };
 
 /// Build an install target for a package the caller has already chosen.
@@ -883,7 +886,8 @@ fn source_skips_integrity_gate(pkg: &Package) -> bool {
     pkg.repo_name == "local" || pkg.ghcr_pkg.is_some()
 }
 
-/// Clears what a finished install of `target` replaces.
+/// Clears what a finished install of `target` replaces, with the links of the
+/// install it replaced that point at nothing now.
 ///
 /// An install beside other versions replaces none of them, only an older
 /// record for its own directory.
@@ -893,7 +897,11 @@ fn clear_superseded(
     config: &Config,
 ) -> SoarResult<()> {
     if !target.keep_others {
-        return remove_old_versions(&target.package, db, false, config);
+        remove_old_versions(&target.package, db, false, config)?;
+        if let Some(existing) = &target.existing_install {
+            remove_stale_links(&config.get_bin_path()?, Path::new(&existing.installed_path));
+        }
+        return Ok(());
     }
     let pkg = &target.package;
     db.with_conn(|conn| {
@@ -1081,33 +1089,7 @@ async fn install_single_package(
         }
     }
 
-    // Keyed on the whole identity rather than the artifact's hash. Two
-    // repositories shipping byte-identical builds are still two installs, and
-    // sharing a directory means removing one deletes the other's files.
-    let content = pkg
-        .bsum
-        .as_deref()
-        .or(pkg.pkg_id.as_deref())
-        .or(pkg.ghcr_pkg.as_deref())
-        .unwrap_or(pkg.download_url.as_str());
-    let dir_suffix: String = hash_string(&format!(
-        "{}:{}:{}:{}:{}",
-        pkg.repo_name,
-        pkg.pkg_family.as_deref().unwrap_or_default(),
-        pkg.pkg_name,
-        pkg.version,
-        content
-    ))[..12]
-        .to_string();
-
-    // The version is in the name so a directory can be read at a glance. It is
-    // not the identity: the hash still is, since two builds of one version must
-    // not collide.
-    let dir_name = if is_safe_component(&pkg.version) {
-        format!("{}-{}-{}", pkg.pkg_name, pkg.version, dir_suffix)
-    } else {
-        format!("{}-{}", pkg.pkg_name, dir_suffix)
-    };
+    let dir_name = install_dir_name(pkg);
     let install_dir = config
         .get_packages_path(target.profile.clone())?
         .join(dir_name);
@@ -1165,10 +1147,16 @@ async fn install_single_package(
         false
     };
 
-    if should_cleanup && install_dir.exists() {
+    let replaced = target.existing_install.as_ref().filter(|e| e.is_installed);
+    let mut kept_links =
+        replaced.map(|e| KeptLinks::new(&bin_dir, Path::new(&e.installed_path), &install_dir));
+    let mut set_aside = None;
+    if replaced.is_some() {
+        set_aside = SetAside::new(&install_dir, core_db.clone())?;
+    } else if should_cleanup && install_dir.exists() {
         debug!(path = %install_dir.display(), "cleaning up existing installation directory");
-        // An archive may ship its directories read-only, and removing an entry
-        // needs write permission on the directory holding it.
+        // An archive may ship its directories read-only, and removing an
+        // entry needs write permission on the directory holding it.
         make_tree_writable(&install_dir);
         fs::remove_dir_all(&install_dir).map_err(|err| {
             SoarError::Custom(format!(
@@ -1197,7 +1185,7 @@ async fn install_single_package(
     let progress_callback = create_progress_bridge(events.clone(), op_id, pkg.pkg_name.clone());
 
     trace!(install_dir = %install_dir.display(), "creating package installer");
-    let installer = PackageInstaller::new(
+    let mut installer = PackageInstaller::new(
         target,
         &install_dir,
         Some(progress_callback),
@@ -1257,7 +1245,7 @@ async fn install_single_package(
                 None
             }
         } else {
-            downloaded_checksum
+            downloaded_checksum.clone()
         };
 
         match (final_checksum, pkg.bsum.as_ref()) {
@@ -1381,7 +1369,9 @@ async fn install_single_package(
         stage: InstallStage::RecordingDatabase,
     });
 
-    let record_id = installer
+    installer.keep_downloaded_checksum(downloaded_checksum);
+
+    let recorded = installer
         .record(
             unlinked,
             eff_portable,
@@ -1390,7 +1380,19 @@ async fn install_single_package(
             eff_portable_share,
             eff_portable_cache,
         )
-        .await?;
+        .await;
+    // A record that fails after it marked the new install installed still
+    // describes the new files, so they stay.
+    let replaced_id = replaced.map(|e| e.id);
+    if recorded.is_ok() || is_recorded(&core_db, pkg, &install_dir, replaced_id) {
+        if let Some(set_aside) = set_aside.take() {
+            set_aside.discard();
+        }
+        if let Some(kept_links) = kept_links.as_mut() {
+            kept_links.done = true;
+        }
+    }
+    let record_id = recorded?;
 
     installer.run_post_install_hook()?;
 
@@ -1413,6 +1415,245 @@ async fn install_single_package(
         "installation complete"
     );
     Ok((install_dir, symlinks, shared))
+}
+
+/// Whether an install at `installed_path` lies in the directory that
+/// `package` installs into under `packages`, so it has the same identity,
+/// layout and profile. Its checksum may not have been known when it was
+/// installed, as for a download that only its lock checks.
+pub(crate) fn installs_into(installed_path: &str, package: &Package, packages: &Path) -> bool {
+    let installed_path = Path::new(installed_path);
+    let Some(dir) = installed_path.file_name() else {
+        return false;
+    };
+    if installed_path.parent() != Some(packages) {
+        return false;
+    }
+    let unchecked = Package {
+        bsum: None,
+        ..package.clone()
+    };
+    [package, &unchecked]
+        .iter()
+        .any(|p| dir == install_dir_name(p).as_str())
+}
+
+/// The name of the directory that `pkg` installs into.
+///
+/// It is keyed on the whole identity rather than the artifact's hash. Two
+/// repositories shipping byte-identical builds are still two installs, and
+/// sharing a directory means removing one deletes the other's files. The
+/// layout is part of it too, so laying out the same download another way
+/// installs beside the old directory, which stays in use until the new one
+/// is complete.
+///
+/// The version is in the name so a directory can be read at a glance. It is
+/// not the identity: the hash still is, since two builds of one version must
+/// not collide.
+pub(crate) fn install_dir_name(pkg: &Package) -> String {
+    let content = pkg
+        .bsum
+        .as_deref()
+        .or(pkg.pkg_id.as_deref())
+        .or(pkg.ghcr_pkg.as_deref())
+        .unwrap_or(pkg.download_url.as_str());
+    let dir_suffix = &hash_string(&format!(
+        "{}:{}:{}:{}:{}:{}",
+        pkg.repo_name,
+        pkg.pkg_family.as_deref().unwrap_or_default(),
+        pkg.pkg_name,
+        pkg.version,
+        content,
+        pkg.layout_digest()
+    ))[..12];
+    if is_safe_component(&pkg.version) {
+        format!("{}-{}-{}", pkg.pkg_name, pkg.version, dir_suffix)
+    } else {
+        format!("{}-{}", pkg.pkg_name, dir_suffix)
+    }
+}
+
+/// A working install moved aside while its own directory is installed again,
+/// so a download or step that fails before the new install is recorded leaves
+/// it as it was. Dropped before [`SetAside::discard`], it puts the install
+/// back and forgets the pending record of the failed one.
+struct SetAside {
+    dir: PathBuf,
+    aside: PathBuf,
+    db: DieselDatabase,
+    done: bool,
+}
+
+/// The command links of an install that another one replaces. Dropped before
+/// the replacement is recorded, it removes the links into the replacement
+/// and puts these back where nothing else has taken their place since.
+struct KeptLinks {
+    bin: PathBuf,
+    links: Vec<(PathBuf, PathBuf)>,
+    replacement: PathBuf,
+    done: bool,
+}
+
+impl KeptLinks {
+    fn new(bin: &Path, installed: &Path, replacement: &Path) -> Self {
+        Self {
+            bin: bin.to_path_buf(),
+            links: links_into(bin, installed),
+            replacement: replacement.to_path_buf(),
+            done: false,
+        }
+    }
+}
+
+impl Drop for KeptLinks {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        for (link, _) in links_into(&self.bin, &self.replacement) {
+            let _ = fs::remove_file(link);
+        }
+        for (link, target) in &self.links {
+            if link.is_symlink() || link.exists() {
+                continue;
+            }
+            if let Err(err) = std::os::unix::fs::symlink(target, link) {
+                warn!("could not put back the link {}: {err}", link.display());
+            }
+        }
+    }
+}
+
+impl SetAside {
+    /// Moves the install in `dir` aside, if there is one to keep.
+    ///
+    /// An install left aside by a run that was interrupted is still the one to
+    /// keep, unless `dir` holds a complete replacement. Otherwise `dir` holds
+    /// what the interrupted run wrote, which is deleted.
+    fn new(dir: &Path, db: DieselDatabase) -> SoarResult<Option<Self>> {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let aside = dir.with_file_name(format!(".{name}.replaced"));
+        if aside.exists() {
+            if is_complete_install(dir) {
+                remove_tree(&aside)?;
+            } else if dir.exists() {
+                remove_tree(dir)?;
+            }
+        }
+        if dir.exists() {
+            fs::rename(dir, &aside).with_context(|| format!("moving {} aside", dir.display()))?;
+        }
+        if !aside.exists() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            dir: dir.to_path_buf(),
+            aside,
+            db,
+            done: false,
+        }))
+    }
+
+    /// Deletes the install that was set aside, once its replacement is
+    /// complete.
+    fn discard(mut self) {
+        self.done = true;
+        make_tree_writable(&self.aside);
+        if let Err(err) = fs::remove_dir_all(&self.aside) {
+            warn!("could not remove {}: {err}", self.aside.display());
+        }
+    }
+}
+
+/// Whether `dir` holds an install that was completed: one that soar wrote
+/// files into and then recorded, which removes its install marker.
+fn is_complete_install(dir: &Path) -> bool {
+    !dir.join(INSTALL_MARKER_FILE).exists()
+        && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn remove_tree(path: &Path) -> SoarResult<()> {
+    make_tree_writable(path);
+    fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
+    Ok(())
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if self.dir.exists() {
+            make_tree_writable(&self.dir);
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+        if let Err(err) = fs::rename(&self.aside, &self.dir) {
+            warn!(
+                "could not put {} back from {}: {err}",
+                self.dir.display(),
+                self.aside.display()
+            );
+        }
+        let forgotten = self.db.with_conn(|conn| {
+            for pending in CoreRepository::list_broken(conn)? {
+                if is_same_path(Path::new(&pending.installed_path), &self.dir) {
+                    CoreRepository::delete(conn, pending.id)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = forgotten {
+            warn!(
+                "could not forget the failed install at {}: {err}",
+                self.dir.display()
+            );
+        }
+    }
+}
+
+/// Whether the database records `pkg` as installed in `dir`, by another
+/// record than `replaced`.
+fn is_recorded(db: &DieselDatabase, pkg: &Package, dir: &Path, replaced: Option<u64>) -> bool {
+    db.with_conn(|conn| {
+        CoreRepository::list_filtered(
+            conn,
+            Some(&pkg.repo_name),
+            Some(&pkg.pkg_name),
+            pkg.pkg_id.as_deref(),
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+        )
+    })
+    .is_ok_and(|rows| {
+        rows.iter().any(|row| {
+            Some(row.id as u64) != replaced && is_same_path(Path::new(&row.installed_path), dir)
+        })
+    })
+}
+
+/// The links in `bin` that lead into `dir`, with what each points at. A link
+/// may name `dir` through another path to its parent, and what it points at
+/// need not exist.
+fn links_into(bin: &Path, dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(entries) = fs::read_dir(bin) else {
+        return Vec::new();
+    };
+    let is_dir = |path: &Path| {
+        path == dir
+            || path.file_name() == dir.file_name()
+                && matches!((path.parent(), dir.parent()), (Some(a), Some(b)) if is_same_path(a, b))
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let link = entry.path();
+            let target = fs::read_link(&link).ok()?;
+            target.ancestors().any(is_dir).then_some((link, target))
+        })
+        .collect()
 }
 
 fn verify_signatures(pubkey_str: &str, install_dir: &Path) -> SoarResult<usize> {

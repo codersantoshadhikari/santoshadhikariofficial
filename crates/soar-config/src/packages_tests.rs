@@ -226,17 +226,3 @@ firefox = { portable = { home = "~/.firefox-home", config = "~/.firefox-config" 
     assert_eq!(portable.home, Some("~/.firefox-home".to_string()));
     assert_eq!(portable.config, Some("~/.firefox-config".to_string()));
 }
-
-#[test]
-fn test_annotated_document() {
-    let config = PackagesConfig::default_config();
-    let doc = config.to_annotated_document();
-
-    assert!(doc.is_ok());
-    let doc_str = doc.unwrap().to_string();
-
-    assert!(doc_str.contains("Soar Declarative Package Configuration"));
-    assert!(doc_str.contains("soar apply"));
-
-    assert!(doc_str.contains("#"));
-}

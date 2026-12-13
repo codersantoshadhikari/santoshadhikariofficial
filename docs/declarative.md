@@ -1,21 +1,29 @@
 ---
 title: Declarative Package Management
-description: Define packages in packages.toml and apply them in one command to keep consistent environments across machines.
+description: Declare packages in soar.stav and apply them in one command to keep consistent environments across machines.
 ---
 
 # Declarative Package Management
 
-Soar supports declarative package management through `packages.toml`. Define your desired packages and apply them in one command to maintain consistent environments across machines.
+Soar supports declarative package management through `soar.stav`. Define your desired packages and apply them in one command to maintain consistent environments across machines. The same file holds soar's settings, which [Configuration](./configuration.md) describes.
 
 This page covers the file structure, every package field, advanced features such as hooks, builds, sandboxing, and portable mode, and the commands used to apply your configuration.
 
 ## Configuration File
 
-Create `packages.toml` at `~/.config/soar/packages.toml`:
+Generate `~/.config/soar/soar.stav`:
 
 ```sh
 soar defpackages
 ```
+
+See [Writing Packages in Stav](#writing-packages-in-stav) for its syntax. The
+`packages.toml` format that the rest of this page describes still works, but it
+is deprecated. Soar warns each time it reads one, and a future release stops
+reading it. Run `soar config --migrate` to move it into `soar.stav`. Soar
+checks that the new file declares the same packages before it moves anything,
+and keeps the old file as `packages.toml.bak`. See
+[Moving From config.toml](./configuration.md#moving-from-config-toml).
 
 ## File Structure
 
@@ -226,9 +234,9 @@ version = "*"
 system = true
 ```
 
-`soar apply` installs the unmarked packages first, then hands the marked ones to a second pass that asks for root. A file with nothing marked asks for no password. Packages declared in `/etc/soar/packages.toml` are system-wide by definition and need no marker.
+`soar apply` installs the unmarked packages first, then hands the marked ones to a second pass that asks for root. A file with nothing marked asks for no password. Packages declared in `/etc/soar/soar.stav` are system-wide by definition and need no marker. The second pass reads only the packages of your file. Its settings come from `/etc/soar/soar.stav`, so your own paths never apply to the system tree.
 
-`--prune` reaches that pass too, but it keeps whatever `/etc/soar/packages.toml` declares, so pruning against your own file cannot remove an administrator's packages.
+`--prune` reaches that pass too, but it keeps whatever the machine's packages file declares, so pruning against your own file cannot remove an administrator's packages. That file is `/etc/soar/soar.stav`, unless `SOAR_SYSTEM_PACKAGES_CONFIG` or `SOAR_SYSTEM_CONFIG` names another one. Then only the packages of that other file are kept.
 
 ### Architecture Mapping
 
@@ -252,6 +260,185 @@ provided for the current architecture, the bare name (`x86_64`/`aarch64`) is
 used as-is. The `{os}` placeholder resolves to the operating system (e.g.
 `linux`), and `{version}` resolves to the package version with any leading
 `v` stripped.
+
+## Writing Packages in Stav
+
+Packages are declared in [stav](https://docs.rs/stav), a typed configuration
+language, in `~/.config/soar/soar.stav`. Generate a starter file with:
+
+```sh
+soar defpackages
+```
+
+A `packages.toml` beside `soar.stav` is still read while `soar.stav` declares
+no packages. If both declare packages, soar stops and asks you to keep one.
+`--packages` and `SOAR_PACKAGES_CONFIG` name another file, in stav or in TOML.
+
+### Listing Packages
+
+A package without options needs no block. List it in `packages`, as `name` or
+`name@version`. A name that starts with a digit is written as a string:
+
+```stav
+packages = [bat, fd, jq, yt-dlp, ripgrep@14.1.0, "7z"]
+```
+
+### Packages With Options
+
+A `package` block takes the options of a table in `packages.toml`, with three
+exceptions. There is no `arch_map`, because `self.arch` builds the URL
+directly. Gitea and Forgejo repositories are always written as `gitea`. The
+deprecated `pkg_id` and `install_patterns` are gone. The block label is the
+package name:
+
+```stav
+defaults {
+  profile = "default"
+}
+
+package obsidian {
+  portable { path = "~/.obsidian" }
+}
+
+package gh {
+  github        = "cli/cli"
+  asset_pattern = "gh_*_linux_#{goarch(self.arch)}.tar.gz"
+}
+```
+
+`self.arch` is the architecture soar runs on (`x86_64`, `aarch64` or
+`riscv64`), and `goarch` gives the name Go tools use for it (`amd64`, `arm64`).
+`soar config --migrate` writes an `arch_map` as a `match` on `self.arch` in each
+field that used `{arch}`.
+A package may be listed in `packages` and have a block too. If both name a
+version, they must agree.
+
+### Recipes
+
+A `recipe` block declares a package that no repository has. It uses the same
+fields as a recipe in a soar repository, but only `update` and the artifacts
+are necessary. Soar finds the newest release with `update`, installs the
+artifact for the architecture it runs on, and records the version, the
+download URL and the BLAKE3 checksum in the lock. The block label is the
+package name:
+
+```stav
+import "soar/host" as host
+
+recipe zellij {
+  update = github(repo = "zellij-org/zellij")
+
+  artifact main {
+    arch    = host.arch
+    asset   = "zellij-#{self.arch}-unknown-linux-musl.tar.gz"
+    install = { "zellij" = "bin/zellij" }
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `update` | Where releases come from. `github(repo = "owner/name")` reads the releases of a GitHub repository. Its `tag` is a regular expression whose first capture group is the version, and the default removes a leading `v`. `prerelease = true` includes pre-releases. `html(url = "...", pattern = "...")` reads the version from the first capture group of `pattern` on a web page. |
+| `version` | The version to install. Leave it out to install the newest release. `soar update` does not change a version that you write. |
+| `artifact <label>` | One download for one architecture. |
+| `extra "<path>"` | A side file to install at `<path>` in the package, from its `url`. |
+| `description`, `homepage` | What the package is, and its web pages. |
+| `profile`, `portable`, `hooks`, `sandbox`, `system` | The same as in a `package` block. |
+
+An artifact takes these fields:
+
+| Field | Description |
+|-------|-------------|
+| `arch` | The architecture the download runs on. |
+| `url` | The download. Write `#{self.version}` where the version goes. |
+| `asset` | A glob, ignoring case, that selects exactly one asset of the GitHub release. Use it in place of `url`. |
+| `root` | The directory in the archive that the paths of `install` start from. |
+| `install` | Paths in the archive and the paths in the package they install to. Soar links each file below `bin/` into its bin directory. |
+| `install_as` | The path in the package for a download that is a single file, such as `bin/jq`. |
+| `links` | Symbolic links to create, from the link to its target. |
+| `blake3` | The checksum of the download. If you write it, soar does not install a download that does not match. |
+| `sha256` | Soar does not check it. An artifact or extra with a `sha256` and no `blake3` is refused, so it is never installed unchecked. |
+
+`host.arch` is the architecture soar runs on, after `import "soar/host" as
+host`. Inside an artifact, `self.arch` is the `arch` of that artifact, so a
+single artifact with `arch = host.arch` serves every architecture. To give each
+architecture a different download, write one artifact for each, with
+`arch = x86_64`, `arch = aarch64` and so on. A map key cannot use `self`, so
+put a directory name that contains the version in `root`, not in the keys of
+`install`.
+
+Soar locks every recipe, also one that names its version, so that the lock
+holds the checksum of each download. A recipe install is in sync while it is
+the build and the layout that the recipe and its lock describe. A download
+that moves to another URL with the same `blake3` is not installed again. If
+you change what a recipe installs, such as its install paths or its version,
+the next apply installs it again. The old install stays in use until the new
+one is complete. `soar update` finds the newest release of each recipe that
+names no version, and records it in the lock.
+
+Hooks read `#{self.version}` as the version of the install they run for. A
+recipe that names its version only tells soar about that version. If it has a
+`pre_remove` hook and you change the version, run `soar apply` before you
+remove the package. Until then, soar does not remove the package, because it
+cannot know the hook of the installed version.
+
+### Splitting Into Files
+
+Lay the files out however you like. `include` adds what another file
+declares, and `packages` lists from every file are merged:
+
+```stav
+packages = [bat]
+
+include "./dev/tools.stav"
+include "./desktop.stav"
+```
+
+Included files must sit in the directory of `soar.stav` or below it.
+
+### The Lock File
+
+Soar never rewrites the files you write. It records what it installs for each
+declared package in `soar.lock.stav`, beside the entry file. Commit the lock
+file with your configuration, so that other machines install the same
+versions.
+
+For each package, the lock records the version, the download URL, the BLAKE3
+checksum of the download, and for a repository package, the repository and
+the id and family of the package. `soar apply` installs exactly
+that. It does not look for newer versions, and it does not run a
+`version_command` again. If the download does not match the recorded
+checksum, soar does not install it. `soar update` installs newer versions and
+records them in the lock.
+
+The lock applies only to recipes and to packages whose declarations name no
+version. A version you write always wins. If you change where a declaration gets its
+package, such as its `url`, `github`, `asset_pattern`, `bsum` or `repo`, or the
+version, `update`, profile, artifacts and side files of a recipe, soar ignores
+the old record
+and resolves the package again on the next apply. When you
+remove a declaration, the next apply removes its record.
+
+Repositories sometimes drop old versions. An installed package at its locked
+version stays as it is. On a machine without it, soar downloads the locked URL
+and checks it against the locked checksum. It does this only while the newest
+entry of the package installs it the same way, with the same binaries, files
+and side files, which the `layout` digest in the lock records. If that is not
+the case, or if the download is not available, `soar apply` reports the
+package and does not install it. Run `soar update <name>` to install the
+newest version from the same repository and record it in the lock. If the
+repository has a different build of the locked version, `soar apply` also
+reports the package. To accept that build, remove the entry of the package
+from the lock file.
+
+While a repository still lists the locked version, its entry decides how soar
+installs it, and the lock only checks that the download is the locked build.
+A repository that fixes the binaries or files of an entry changes the install
+without a change of version.
+
+Each architecture has its own record, so machines of different architectures
+can share one lock file. A `packages.toml` has no lock file. Soar writes
+versions back into that file instead.
 
 ## Forge Integration
 
@@ -651,7 +838,7 @@ fs_write = ["/tmp/build"]
 
 ### Basic Apply
 
-To install all packages defined in your `packages.toml`:
+To install all packages declared in your `soar.stav`:
 
 ```sh
 soar apply
@@ -661,23 +848,23 @@ soar apply
 
 | Option | Flag | Description |
 |--------|------|-------------|
-| Prune | `--prune` | Remove packages not listed in packages.toml |
+| Prune | `--prune` | Remove packages that are not declared |
 | Dry run | `--dry-run` | Show what would be done without making changes |
 | Yes | `--yes` | Auto-confirm all prompts |
-| Config | `--packages <path>` | Use custom packages.toml path |
+| Config | `--packages <path>` | Read the packages from another file |
 | No verify | `--no-verify` | Skip checksum verification (security risk) |
 | Only system | `--only-system` | With `--system`, apply only the packages marked `system = true`. `soar apply` passes this to the privileged pass itself |
 
 ### Pruning Unlisted Packages
 
-To also remove packages that are not listed in your `packages.toml`:
+To also remove packages that are not declared in your `soar.stav`:
 
 ```sh
 soar apply --prune
 ```
 
 ::: warning
-The `--prune` flag will remove any installed packages not defined in your `packages.toml`. Make sure your configuration includes all packages you want to keep.
+The `--prune` flag will remove any installed packages not declared in your `soar.stav`. Make sure your configuration includes all packages you want to keep.
 :::
 
 ### Dry Run
@@ -690,33 +877,38 @@ soar apply --dry-run
 
 ### Custom Config File
 
-Use a packages.toml from a custom location:
+Read the packages from another file:
 
 ```sh
-soar apply --packages /path/to/custom-packages.toml
+soar apply --packages /path/to/other.stav
 ```
 
 ## Defpackages Command
 
-Generate a template `packages.toml` with examples:
+Generate a starter `soar.stav`:
 
 ```sh
 soar defpackages
 ```
 
-This creates `~/.config/soar/packages.toml` with commented examples showing all available options.
+This creates `~/.config/soar/soar.stav`, the same file `soar defconfig`
+writes. It refuses to run when `soar.stav` already exists, or when a
+`config.toml` or `packages.toml` sits beside it. Run `soar config --migrate`
+to move those files instead.
 
 ## Environment Override
 
-You can override the default packages.toml path using the `SOAR_PACKAGES_CONFIG` environment variable:
+Soar reads packages from `soar.stav`, or from the stav file that `SOAR_CONFIG`
+or `-c` names, unless the `SOAR_PACKAGES_CONFIG` environment variable names
+another file:
 
 ```sh
-export SOAR_PACKAGES_CONFIG=/path/to/my-packages.toml
+export SOAR_PACKAGES_CONFIG=/path/to/packages.stav
 soar apply
 ```
 
 In system mode the variable is `SOAR_SYSTEM_PACKAGES_CONFIG`, defaulting to
-`/etc/soar/packages.toml`. `SOAR_PACKAGES_CONFIG` is ignored there, so a user's
+`/etc/soar/soar.stav`. `SOAR_PACKAGES_CONFIG` is ignored there, so a user's
 file never becomes the machine's file by accident.
 
 ## Best Practices

@@ -12,6 +12,8 @@ fn test_is_safe_component() {
     assert!(!super::is_safe_component("."));
     assert!(!super::is_safe_component(".."));
     assert!(!super::is_safe_component("a/b"));
+    assert!(!super::is_safe_component("alpha/"));
+    assert!(!super::is_safe_component("alpha/."));
     assert!(!super::is_safe_component("../etc"));
     assert!(!super::is_safe_component("../../home/user/.bashrc"));
     assert!(!super::is_safe_component("/etc/passwd"));
@@ -296,4 +298,21 @@ fn test_icons_dir() {
     // System mode
     let icons = icons_dir(true);
     assert_eq!(icons, PathBuf::from("/usr/local/share/icons/hicolor"));
+}
+
+#[test]
+fn a_path_through_a_symlink_is_the_same_path() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let other = root.path().join("other");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&store, root.path().join("alias")).unwrap();
+
+    assert!(super::is_same_path(&store, &root.path().join("alias")));
+    assert!(!super::is_same_path(&store, &other));
+    assert!(super::is_same_path(
+        std::path::Path::new("/missing/a"),
+        std::path::Path::new("/missing/a")
+    ));
 }

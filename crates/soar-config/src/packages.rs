@@ -1,29 +1,23 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
-    sync::{LazyLock, RwLock},
+    path::{Path, PathBuf},
 };
 
 use documented::{Documented, DocumentedFields};
 use serde::{Deserialize, Serialize};
-use soar_utils::path::xdg_config_home;
 use toml_edit::DocumentMut;
 use tracing::info;
 
+pub use crate::entry::is_stav;
 use crate::{
-    annotations::annotate_toml_table,
+    config::{is_system_mode, path_env, path_env_var},
+    entry,
     error::{ConfigError, Result},
+    packages_stav,
+    recipe::Recipe,
     utils::write_atomic,
 };
-
-/// Path to the packages configuration file
-pub static PACKAGES_CONFIG_PATH: LazyLock<RwLock<PathBuf>> = LazyLock::new(|| {
-    RwLock::new(match std::env::var("SOAR_PACKAGES_CONFIG") {
-        Ok(path_str) => PathBuf::from(path_str),
-        Err(_) => xdg_config_home().join("soar").join("packages.toml"),
-    })
-});
 
 /// Declarative package configuration.
 /// Defines the desired set of packages to be installed.
@@ -36,6 +30,34 @@ pub struct PackagesConfig {
     /// Supports both simple string form (version) and detailed table form.
     #[serde(default)]
     pub packages: HashMap<String, PackageSpec>,
+
+    /// What the lock file records for packages whose declarations name no
+    /// version, on this architecture. Only a stav packages file has a lock.
+    #[serde(skip)]
+    pub locked: HashMap<String, Locked>,
+}
+
+/// What a lock file records about a declared package on one architecture.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Locked {
+    /// The version installed.
+    pub version: String,
+    /// The repository it was installed from, for a repository package.
+    pub repo: Option<String>,
+    /// The id of the repository package, so another package of the same
+    /// name is not taken for it.
+    pub pkg_id: Option<String>,
+    /// The family of the repository package, for the same reason.
+    pub family: Option<String>,
+    /// Where it was downloaded from, for a `url` or forge package.
+    pub url: Option<String>,
+    /// The BLAKE3 checksum of what was downloaded.
+    pub bsum: Option<String>,
+    /// For a repository package, a digest of how its entry lays the install
+    /// out. A version the repository has dropped is only installed from its
+    /// URL while the newest entry still has the same layout. A version the
+    /// repository still lists takes its layout from that entry.
+    pub layout: Option<String>,
 }
 
 /// Default settings for all packages.
@@ -73,6 +95,9 @@ pub enum PackageSpec {
     Simple(String),
     /// Detailed form: full options table
     Detailed(Box<PackageOptions>),
+    /// A `recipe` block, which only a stav packages file declares.
+    #[serde(skip)]
+    Recipe(Box<Recipe>),
 }
 
 impl Default for PackageSpec {
@@ -83,7 +108,7 @@ impl Default for PackageSpec {
 
 /// Binary mapping for custom symlink creation.
 /// Maps a source executable path to a custom symlink name.
-#[derive(Clone, Debug, Deserialize, Serialize, Documented, DocumentedFields)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Documented, DocumentedFields)]
 pub struct BinaryMapping {
     /// Path to the executable within the package (relative to install dir).
     pub source: String,
@@ -95,7 +120,9 @@ pub struct BinaryMapping {
 
 /// Hook commands to run at various stages of package installation.
 /// Commands are run with environment variables for paths.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Documented, DocumentedFields)]
+#[derive(
+    Clone, Debug, PartialEq, Default, Deserialize, Serialize, Documented, DocumentedFields,
+)]
 pub struct PackageHooks {
     /// Command to run after the package is downloaded (before extraction).
     pub post_download: Option<String>,
@@ -111,7 +138,9 @@ pub struct PackageHooks {
 }
 
 /// Build configuration for compiling packages from source.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Documented, DocumentedFields)]
+#[derive(
+    Clone, Debug, PartialEq, Default, Deserialize, Serialize, Documented, DocumentedFields,
+)]
 pub struct BuildConfig {
     /// Shell commands to run for building the package.
     /// Commands are executed in sequence. If any command fails, the build stops.
@@ -126,7 +155,9 @@ pub struct BuildConfig {
 
 /// Sandbox configuration for restricting hook and build command execution.
 /// Uses Landlock (Linux 5.13+) to restrict filesystem access.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Documented, DocumentedFields)]
+#[derive(
+    Clone, Debug, PartialEq, Default, Deserialize, Serialize, Documented, DocumentedFields,
+)]
 pub struct SandboxConfig {
     /// Whether sandboxing is enabled. Defaults to `true` when Landlock is
     /// available. Set to `false` to skip sandboxing entirely (overrides
@@ -266,7 +297,7 @@ pub struct PackageOptions {
 
     /// Install this package system-wide, under the system root rather than the
     /// user's. `soar apply` installs these in a separate step that asks for
-    /// root; a package declared in `/etc/soar/packages.toml` is system-wide
+    /// root; a package declared in `/etc/soar/soar.stav` is system-wide
     /// already and does not need the marker.
     pub system: Option<bool>,
 
@@ -322,7 +353,9 @@ pub struct PackageOptions {
 }
 
 /// Portable directory configuration for a package.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Documented, DocumentedFields)]
+#[derive(
+    Clone, Debug, PartialEq, Default, Deserialize, Serialize, Documented, DocumentedFields,
+)]
 pub struct PortableConfig {
     /// Base portable path (sets portable_home and portable_config).
     pub path: Option<String>,
@@ -341,7 +374,7 @@ pub struct PortableConfig {
 }
 
 /// Resolved package specification with name included.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedPackage {
     pub name: String,
     pub family: Option<String>,
@@ -381,6 +414,14 @@ pub struct ResolvedPackage {
     pub binary_only: bool,
     pub system: bool,
     pub arch_map: Option<HashMap<String, String>>,
+    /// What the lock file records for this package, when its declaration
+    /// names no version.
+    pub locked: Option<Locked>,
+    /// A digest of the declaration as soar read it. A lock entry is only
+    /// written while the declaration still has this digest.
+    pub declared: Option<String>,
+    /// The recipe that declares the package, when one does.
+    pub recipe: Option<Box<Recipe>>,
 }
 
 impl PackageSpec {
@@ -427,6 +468,9 @@ impl PackageSpec {
                     binary_only: defaults.and_then(|d| d.binary_only).unwrap_or(false),
                     system: defaults.and_then(|d| d.system).unwrap_or(false),
                     arch_map: None,
+                    locked: None,
+                    declared: None,
+                    recipe: None,
                 }
             }
             PackageSpec::Detailed(opts) => {
@@ -486,6 +530,31 @@ impl PackageSpec {
                         .or_else(|| defaults.and_then(|d| d.system))
                         .unwrap_or(false),
                     arch_map: opts.arch_map.clone(),
+                    locked: None,
+                    declared: None,
+                    recipe: None,
+                }
+            }
+            PackageSpec::Recipe(recipe) => {
+                ResolvedPackage {
+                    name: name.to_string(),
+                    version: recipe.version.clone(),
+                    // The recipe's own sandbox may name its version, so it is
+                    // merged in once the version is known.
+                    sandbox: defaults.and_then(|d| d.sandbox.clone()),
+                    repo: Some("local".to_owned()),
+                    profile: recipe
+                        .profile
+                        .clone()
+                        .or_else(|| defaults.and_then(|d| d.profile.clone())),
+                    portable: recipe.portable.clone(),
+                    hooks: recipe.hooks.clone(),
+                    system: recipe
+                        .system
+                        .or_else(|| defaults.and_then(|d| d.system))
+                        .unwrap_or(false),
+                    recipe: Some(recipe.clone()),
+                    ..Default::default()
                 }
             }
         }
@@ -511,19 +580,18 @@ impl ResolvedPackage {
 }
 
 impl PackagesConfig {
-    /// The packages file a given `--packages` argument names.
-    ///
-    /// Without one, the configured path, which follows system mode.
-    pub fn resolve_path(path: Option<&str>) -> PathBuf {
+    /// The packages file a given `--packages` argument names, or else the
+    /// one [`entry::packages_file`] finds.
+    pub fn resolve_path(path: Option<&str>) -> Result<PathBuf> {
         match path {
-            Some(p) => PathBuf::from(p),
-            None => PACKAGES_CONFIG_PATH.read().unwrap().clone(),
+            Some(path) => Ok(PathBuf::from(path)),
+            None => entry::packages_file(),
         }
     }
 
     /// Load packages configuration from file.
     pub fn load(path: Option<&str>) -> Result<Self> {
-        let config_path = Self::resolve_path(path);
+        let config_path = Self::resolve_path(path)?;
 
         if !config_path.exists() {
             return Err(ConfigError::PackagesConfigNotFound(
@@ -531,6 +599,11 @@ impl PackagesConfig {
             ));
         }
 
+        if is_stav(&config_path) {
+            return packages_stav::load(&config_path);
+        }
+
+        entry::warn_deprecated(&config_path);
         let content = fs::read_to_string(&config_path)?;
         let config: PackagesConfig = toml::from_str(&content)?;
         Ok(config)
@@ -540,63 +613,40 @@ impl PackagesConfig {
     pub fn resolved_packages(&self) -> Vec<ResolvedPackage> {
         self.packages
             .iter()
-            .map(|(name, spec): (&String, &PackageSpec)| spec.resolve(name, self.defaults.as_ref()))
+            .map(|(name, spec): (&String, &PackageSpec)| {
+                let mut resolved = spec.resolve(name, self.defaults.as_ref());
+                resolved.locked = self.locked.get(name).cloned();
+                resolved.declared = Some(packages_stav::digest(spec));
+                resolved
+            })
             .collect()
     }
 
-    /// Create a default configuration.
-    // Still populated while the OCI path exists; see the field's deprecation.
-    #[allow(deprecated)]
-    pub fn default_config() -> Self {
-        Self {
-            defaults: Some(PackageDefaults {
-                profile: Some("default".to_string()),
-                binary_only: Some(false),
-                system: None,
-                install_patterns: None,
-                sandbox: None,
-            }),
-            packages: HashMap::new(),
+    /// Records in the lock file what is installed for declared packages, and
+    /// drops entries for packages that are no longer declared.
+    ///
+    /// `read` holds the declarations the records come from, as soar read
+    /// them. A record is left out when its declaration or lock entry changed
+    /// since then.
+    ///
+    /// A TOML packages file has no lock, so nothing is recorded for it.
+    pub fn record_locked(
+        records: &[(String, Locked)],
+        read: &[ResolvedPackage],
+        config_path: Option<&str>,
+    ) -> Result<()> {
+        let path = Self::resolve_path(config_path)?;
+        if !is_stav(&path) || !path.try_exists()? {
+            return Ok(());
         }
-    }
-
-    /// Convert config to an annotated TOML document with field documentation.
-    pub fn to_annotated_document(&self) -> Result<DocumentMut> {
-        use toml_edit::Item;
-
-        let toml_string = toml::to_string_pretty(self)?;
-        let mut doc = toml_string.parse::<DocumentMut>()?;
-
-        let header = r#"# Soar Declarative Package Configuration
-# Run `soar apply` to install packages defined here.
-# Run `soar apply --prune` to also remove packages not listed.
-#
-# Package format:
-#   package_name = "*"                    # Latest version
-#   package_name = "1.2.3"                # Specific version (pinned)
-#   package_name = { version = "1.2" }    # Same as above
-#   package_name = { family = "pkg", repo = "bincache" }
-#   package_name = { pinned = true, portable = { home = "~/.pkg" } }
-#   package_name = { version = "*", system = true }   # Installed system-wide
-#
-# `soar apply` applies the system-wide packages in a second pass that asks for
-# root. Packages declared in /etc/soar/packages.toml are system-wide already.
-
-"#;
-        doc.as_table_mut().decor_mut().set_prefix(header);
-
-        annotate_toml_table::<PackagesConfig>(doc.as_table_mut(), true)?;
-
-        if let Some(Item::Table(defaults_table)) = doc.get_mut("defaults") {
-            annotate_toml_table::<PackageDefaults>(defaults_table, false)?;
-        }
-
-        Ok(doc)
+        packages_stav::record(&path, records, read)
     }
 
     /// Update package fields in packages.toml.
     ///
-    /// This preserves comments and formatting in the file.
+    /// This preserves comments and formatting in the file. A stav packages
+    /// file is never rewritten: what is installed goes to its lock file, by
+    /// [`Self::record_locked`].
     /// - If `new_url` is provided, the `url` field is updated and `version` is updated only if it already exists.
     /// - If only `new_version` is provided, the `version` field is added/updated.
     /// - Simple string specs are skipped (user explicitly set a version).
@@ -613,10 +663,7 @@ impl PackagesConfig {
             (None, None) => return Ok(()),
         };
 
-        let config_path = match config_path {
-            Some(p) => PathBuf::from(p),
-            None => PACKAGES_CONFIG_PATH.read().unwrap().clone(),
-        };
+        let config_path = Self::resolve_path(config_path)?;
 
         if !config_path.exists() {
             return Err(ConfigError::PackagesConfigNotFound(
@@ -624,6 +671,12 @@ impl PackagesConfig {
             ));
         }
 
+        if is_stav(&config_path) {
+            return Ok(());
+        }
+
+        // The same lock as a migration, which moves this file away.
+        let _held = crate::entry::lock(&config_path)?;
         let content = fs::read_to_string(&config_path)?;
         let mut doc = content.parse::<DocumentMut>()?;
 
@@ -684,27 +737,19 @@ impl PackagesConfig {
     }
 }
 
-/// Generate a default packages configuration file.
+/// Writes a documented entry file where soar reads packages from.
 pub fn generate_default_packages_config() -> Result<()> {
-    let config_path = PACKAGES_CONFIG_PATH.read().unwrap().clone();
-
-    if config_path.exists() {
-        return Err(ConfigError::PackagesConfigAlreadyExists);
-    }
-
-    let def_config = PackagesConfig::default_config();
-    let annotated_doc = def_config.to_annotated_document()?;
-
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    write_atomic(&config_path, &annotated_doc.to_string())?;
-    info!(
-        "Default packages configuration generated at: {}",
-        config_path.display()
-    );
-    Ok(())
+    let path = match path_env("PACKAGES_CONFIG", is_system_mode()) {
+        Some(path) if !is_stav(Path::new(&path)) => {
+            return Err(ConfigError::Custom(format!(
+                "{} names {path}, but `soar defpackages` writes stav; name a .stav file instead",
+                path_env_var("PACKAGES_CONFIG", is_system_mode()),
+            )));
+        }
+        Some(path) => PathBuf::from(path),
+        None => entry::path(),
+    };
+    entry::generate(&path, &[])
 }
 
 #[cfg(test)]

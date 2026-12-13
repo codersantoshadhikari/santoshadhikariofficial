@@ -22,9 +22,13 @@ use logging::setup_logging;
 use progress::{ProgressGuard, create_download_job, handle_download_progress, spawn_event_handler};
 use remove::remove_packages;
 use run::run_package;
-use soar_config::config::{
-    self, CONFIG_PATH, Config, PATH_ENV_SUFFIXES, enable_system_mode, generate_default_config,
-    get_config, path_env_var, set_current_profile,
+use soar_config::{
+    config::{
+        self, CONFIG_PATH, PATH_ENV_SUFFIXES, enable_system_mode, generate_default_config,
+        get_config, path_env_var, set_current_profile,
+    },
+    edit,
+    entry::{self, SettingsFile},
 };
 use soar_core::{
     SoarResult,
@@ -165,7 +169,16 @@ fn requires_root(command: &cli::Commands) -> bool {
                 ..
             }
             | cli::Commands::Config {
-                edit: Some(_)
+                edit: Some(_),
+                ..
+            }
+            | cli::Commands::Config {
+                action: Some(cli::ConfigAction::Set { .. } | cli::ConfigAction::Unset { .. }),
+                ..
+            }
+            | cli::Commands::Config {
+                migrate: true,
+                ..
             }
             | cli::Commands::Repo {
                 action: cli::RepoAction::Add { .. }
@@ -340,6 +353,117 @@ fn parse_headers(headers: &[String]) -> SoarResult<HeaderMap> {
         .collect()
 }
 
+/// Reads or changes one setting in the stav program.
+fn handle_config_action(action: cli::ConfigAction) -> SoarResult<()> {
+    let entry = edit::settings_entry()?.ok_or_else(|| {
+        SoarError::Custom(
+            "settings come from config.toml, which soar does not edit; run `soar config \
+             --migrate` first"
+                .to_owned(),
+        )
+    })?;
+    let key = match &action {
+        cli::ConfigAction::Get {
+            key,
+        }
+        | cli::ConfigAction::Set {
+            key, ..
+        }
+        | cli::ConfigAction::Unset {
+            key,
+        } => key.clone(),
+    };
+    let path = edit::parse_path(&key)?;
+    if !matches!(action, cli::ConfigAction::Get { .. })
+        && !["settings", "profile", "repository"].contains(&path[0].as_str())
+    {
+        return Err(SoarError::Custom(format!(
+            "`{key}` is not a setting; settings start with `settings`, `profile` or `repository`"
+        )));
+    }
+    match action {
+        cli::ConfigAction::Get {
+            ..
+        } => {
+            let value = edit::get(&entry, &path)?;
+            if utils::json_enabled() {
+                json_output::emit(&serde_json::json!({ "key": key, "value": value }))?;
+            } else {
+                match value {
+                    serde_json::Value::String(text) => info!("{text}"),
+                    other => info!("{other}"),
+                }
+            }
+        }
+        cli::ConfigAction::Set {
+            value, ..
+        } => {
+            edit::set_text(&entry, &path, &value)?;
+            info!("Set {key} in {}", entry.display());
+        }
+        cli::ConfigAction::Unset {
+            ..
+        } => {
+            edit::apply(&entry, &[edit::Change::Unset(path)])?;
+            info!("Unset {key} in {}", entry.display());
+        }
+    }
+    Ok(())
+}
+
+/// Prints, opens or migrates the file soar reads its settings from.
+///
+/// It runs before the configuration loads, so a file that does not load can
+/// still be opened and fixed.
+fn handle_config(edit: Option<Option<String>>, migrate: bool) -> SoarResult<()> {
+    if migrate {
+        let migration = soar_config::migrate::migrate(|config, declared| {
+            soar_operations::apply::installed_local_locks(config, declared)
+                .map_err(|err| soar_config::error::ConfigError::Custom(err.to_string()))
+        })?;
+        for (from, backup) in &migration.moved {
+            info!(
+                "Moved {} into {}, and kept it as {}",
+                from.display(),
+                migration.entry.display(),
+                backup.display()
+            );
+        }
+        for note in &migration.notes {
+            warn!("{note}");
+        }
+        return Ok(());
+    }
+
+    let file = entry::settings_file();
+    if let Some(editor) = edit {
+        let editor = editor
+            .or_else(|| env::var("EDITOR").ok())
+            .unwrap_or_else(|| "vi".to_string());
+        let path = file.map_or_else(|_| entry::path(), |file| file.path().to_path_buf());
+        return open_in_editor(&editor, &path);
+    }
+    match file? {
+        SettingsFile::Default(path) => {
+            warn!(
+                "{} does not exist, so every setting has its default. `soar defconfig` writes \
+                 one that documents them",
+                path.display()
+            );
+        }
+        SettingsFile::Stav(path) | SettingsFile::Toml(path) => {
+            let content = fs::read_to_string(&path).map_err(|err| {
+                SoarError::IoError {
+                    action: format!("reading {}", path.display()),
+                    source: err,
+                }
+            })?;
+            info!("{content}");
+        }
+    }
+    Ok(())
+}
+
 /// Opens `path` in `editor`, which, like `$EDITOR`, may carry arguments of its
 /// own such as `code --wait`. It is run through the shell, with the path
 /// passed as an argument rather than spliced into the command line.
@@ -442,6 +566,15 @@ async fn handle_cli() -> SoarResult<()> {
         cli::Commands::Recipe {
             action,
         } => recipe::handle_recipe_action(action)?,
+        cli::Commands::Config {
+            action: Some(action),
+            ..
+        } => handle_config_action(action)?,
+        cli::Commands::Config {
+            action: None,
+            edit,
+            migrate,
+        } => handle_config(edit, migrate)?,
         command => {
             config::init()?;
             soar_dl::forge::set_instance_token_vars(
@@ -647,9 +780,12 @@ async fn handle_cli() -> SoarResult<()> {
                 cli::Commands::Env => {
                     let config = get_config();
                     let paths = json_output::EnvJson {
-                        config: CONFIG_PATH.read()?.display().to_string(),
-                        packages_config: soar_config::packages::PACKAGES_CONFIG_PATH
-                            .read()?
+                        config: entry::settings_file()
+                            .map(|file| file.path().to_path_buf())
+                            .unwrap_or_else(|_| entry::path())
+                            .display()
+                            .to_string(),
+                        packages_config: soar_config::packages::PackagesConfig::resolve_path(None)?
                             .display()
                             .to_string(),
                         bin: config.get_bin_path()?.display().to_string(),
@@ -695,36 +831,8 @@ async fn handle_cli() -> SoarResult<()> {
                     }
                 }
                 cli::Commands::Config {
-                    edit,
-                } => {
-                    let config_path = CONFIG_PATH.read().unwrap();
-                    match edit {
-                        Some(editor) => {
-                            let editor = editor
-                                .or_else(|| env::var("EDITOR").ok())
-                                .unwrap_or_else(|| "vi".to_string());
-                            open_in_editor(&editor, &config_path)?;
-                        }
-                        None => {
-                            let content = match fs::read_to_string(&*config_path) {
-                                Ok(v) => v,
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                    warn!("Config file {} not found", config_path.display());
-                                    let def_config = Config::default_config::<&str>(&[]);
-                                    toml::to_string_pretty(&def_config)?
-                                }
-                                Err(err) => {
-                                    return Err(SoarError::IoError {
-                                        action: "reading config".to_string(),
-                                        source: err,
-                                    });
-                                }
-                            };
-                            info!("{}", content);
-                            return Ok(());
-                        }
-                    };
-                }
+                    ..
+                } => unreachable!("handled before the configuration loads"),
                 cli::Commands::Apply {
                     prune,
                     dry_run,

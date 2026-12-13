@@ -14,30 +14,36 @@ pub enum ConfigError {
     #[error(transparent)]
     #[diagnostic(
         code(soar_config::toml_deserialize),
-        help("Check your config.toml syntax and structure")
+        help("Check the syntax and structure of your TOML file")
     )]
     TomlDeError(#[from] toml::de::Error),
 
-    #[error("Configuration file already exists")]
+    #[error("{0} already exists")]
     #[diagnostic(
         code(soar_config::already_exists),
-        help("Remove the existing config file or use a different location")
+        help("Keep the existing file, or remove it to start over")
     )]
-    ConfigAlreadyExists,
+    ConfigAlreadyExists(String),
 
     #[error("Packages configuration file not found: {0}")]
     #[diagnostic(
         code(soar_config::packages_not_found),
-        help("Create a packages.toml file or run `soar defpackages` to generate one")
+        help("Run `soar defpackages` to generate a soar.stav")
     )]
     PackagesConfigNotFound(String),
 
-    #[error("Packages configuration file already exists")]
-    #[diagnostic(
-        code(soar_config::packages_already_exists),
-        help("Remove the existing packages.toml file or use a different location")
-    )]
-    PackagesConfigAlreadyExists,
+    #[error("Both {toml} and {stav} declare {what}")]
+    #[diagnostic(code(soar_config::ambiguous), help("{hint}"))]
+    BothConfigs {
+        toml: String,
+        stav: String,
+        what: &'static str,
+        hint: &'static str,
+    },
+
+    #[error("{0}")]
+    #[diagnostic(code(soar_config::stav))]
+    Stav(String),
 
     #[error("Invalid profile: {0}")]
     #[diagnostic(

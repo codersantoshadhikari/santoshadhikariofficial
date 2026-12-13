@@ -11,7 +11,7 @@ use tracing::debug;
 
 use crate::{
     BrokenPackage, FailedInfo, HealthReport, RemoveReport, RemovedInfo, SoarContext,
-    progress::next_op_id, utils::get_package_hooks,
+    progress::next_op_id, utils::declared_hooks,
 };
 
 /// Check system health: PATH configuration, broken packages, and broken symlinks.
@@ -70,6 +70,10 @@ pub async fn remove_broken_packages(ctx: &SoarContext) -> SoarResult<RemoveRepor
     let diesel_db = ctx.diesel_core_db()?.clone();
 
     let broken = diesel_db.with_conn(CoreRepository::list_broken)?;
+    if broken.is_empty() {
+        return Ok(RemoveReport::default());
+    }
+    let hooks = declared_hooks(None)?;
 
     let mut removed = Vec::new();
     let mut failed = Vec::new();
@@ -86,14 +90,19 @@ pub async fn remove_broken_packages(ctx: &SoarContext) -> SoarResult<RemoveRepor
             stage: RemoveStage::RemovingDirectory,
         });
 
-        let (hooks, sandbox) = get_package_hooks(&pkg_name);
-        let installed_pkg = package.into();
-        let remover = PackageRemover::new(installed_pkg, diesel_db.clone(), ctx.config().clone())
-            .await
-            .with_hooks(hooks)
-            .with_sandbox(sandbox);
+        let removal = match hooks.of(&pkg_name, &repo_name, &version) {
+            Ok((hooks, sandbox)) => {
+                PackageRemover::new(package.into(), diesel_db.clone(), ctx.config().clone())
+                    .await
+                    .with_hooks(hooks)
+                    .with_sandbox(sandbox)
+                    .remove()
+                    .await
+            }
+            Err(err) => Err(err),
+        };
 
-        match remover.remove().await {
+        match removal {
             Ok(()) => {
                 ctx.events().emit(SoarEvent::Removing {
                     op_id,
