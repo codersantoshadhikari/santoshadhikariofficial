@@ -5,10 +5,11 @@
 use std::error::Error;
 
 use diesel::{
-    Connection, QueryResult, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
-    sql_types::Integer,
+    BoolExpressionMethods, Connection, ExpressionMethods, QueryDsl, QueryResult, QueryableByName,
+    RunQueryDsl, SqliteConnection, sql_query, sql_types::Integer,
 };
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use soar_utils::url::url_family;
 use tracing::trace;
 
 pub const CORE_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/core");
@@ -40,7 +41,81 @@ pub(crate) fn has_pending(conn: &mut SqliteConnection, db_type: &DbType) -> bool
 /// used Diesel. A database from then already holds those tables.
 const PRE_DIESEL_BASELINE: &str = "20251019";
 
+/// The core migration that replaces `packages` to make `pkg_id` nullable.
+const PACKAGE_REBUILD: &str = "202607280000000000";
+
+/// The core migration after which the family of a URL install holds neither
+/// its filename nor its release. [`rewrite_url_families`] updates the rows.
+const URL_FAMILY: &str = "202612150000000000";
+
+/// Apply outstanding migrations, including on a copy of a read-only database.
 pub fn apply_migrations(
+    conn: &mut SqliteConnection,
+    db_type: &DbType,
+) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    if matches!(db_type, DbType::Core) {
+        let pending = conn.pending_migrations(CORE_MIGRATIONS)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let is_pending =
+            |version: &str| pending.iter().any(|m| m.name().version() == version.into());
+        let refamily = is_pending(URL_FAMILY);
+        if is_pending(PACKAGE_REBUILD) {
+            return upgrade_through_rebuild(conn, refamily);
+        }
+        if refamily {
+            return conn.immediate_transaction(|conn| {
+                run_pending(conn, db_type)?;
+                rewrite_url_families(conn)?;
+                Ok(())
+            });
+        }
+    }
+    run_pending(conn, db_type)
+}
+
+/// The rebuild opts out of Diesel's transaction because SQLite only changes
+/// foreign-key enforcement outside a transaction. Disable it here instead:
+/// otherwise dropping `packages` cascades into `portable_package`. The outer
+/// transaction covers both the rebuild and Diesel's migration record.
+fn upgrade_through_rebuild(
+    conn: &mut SqliteConnection,
+    refamily: bool,
+) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    let enabled = sql_query("SELECT foreign_keys AS n FROM pragma_foreign_keys")
+        .get_result::<Count>(conn)?
+        .n
+        != 0;
+    sql_query("PRAGMA foreign_keys = OFF").execute(conn)?;
+    let result = conn.immediate_transaction(|conn| {
+        let staged = sql_query(
+            "SELECT count(*) AS n FROM sqlite_schema
+             WHERE type = 'table' AND name = 'packages_new' COLLATE NOCASE",
+        )
+        .get_result::<Count>(conn)?;
+        if staged.n != 0 {
+            return Err(
+                "packages_new already exists, possibly from an interrupted upgrade. \
+                        Back up the installed database before recovery. Do not drop this table."
+                    .into(),
+            );
+        }
+        // Check pending versions again under the write lock. Another process
+        // may have finished upgrading while this one waited.
+        run_pending(conn, &DbType::Core)?;
+        if refamily {
+            rewrite_url_families(conn)?;
+        }
+        Ok(())
+    });
+    if enabled {
+        sql_query("PRAGMA foreign_keys = ON").execute(conn)?;
+    }
+    result
+}
+
+fn run_pending(
     conn: &mut SqliteConnection,
     db_type: &DbType,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
@@ -54,6 +129,70 @@ pub fn apply_migrations(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// Gives each URL install the family that [`url_family`] derives from its
+/// download URL.
+///
+/// Only a family that the old rule derived is rewritten, so a family that
+/// came from anywhere else stays. An install with a portable directory named
+/// after its family keeps the family too. A second pass changes nothing, which matters
+/// when another process upgraded the database first.
+fn rewrite_url_families(conn: &mut SqliteConnection) -> QueryResult<()> {
+    use crate::schema::core::{packages::dsl::*, portable_package as portable};
+
+    // An empty portable path stands for a directory named after the family,
+    // so a new family would leave the settings kept there behind.
+    let derived: Vec<i32> = portable::table
+        .filter(
+            portable::portable_path
+                .eq("")
+                .or(portable::portable_home.eq(""))
+                .or(portable::portable_config.eq(""))
+                .or(portable::portable_share.eq(""))
+                .or(portable::portable_cache.eq("")),
+        )
+        .select(portable::package_id)
+        .load(conn)?;
+    let rows: Vec<(i32, Option<String>, Option<String>, String)> = packages
+        .filter(repo_name.eq("local"))
+        .order(id.asc())
+        .select((id, pkg_family, download_url, version))
+        .load(conn)?;
+    for (row, family, url, row_version) in rows {
+        let (Some(family), Some(url)) = (family, url) else {
+            continue;
+        };
+        if derived.contains(&row) {
+            continue;
+        }
+        if !legacy_url_family(&url).is_some_and(|old| old.eq_ignore_ascii_case(&family)) {
+            continue;
+        }
+        if let Some(new) = url_family(&url, &row_version)
+            && new != family
+        {
+            diesel::update(packages.filter(id.eq(row)))
+                .set(pkg_family.eq(new))
+                .execute(conn)?;
+        }
+    }
+    Ok(())
+}
+
+/// The family that soar derived from a URL before [`URL_FAMILY`]: the host
+/// and the first two segments of the path, filename included.
+fn legacy_url_family(url: &str) -> Option<String> {
+    let url = url.trim().to_lowercase();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).take(2).collect();
+    match parts.as_slice() {
+        [] => None,
+        parts => Some(format!("{host}.{}", parts.join("."))),
     }
 }
 

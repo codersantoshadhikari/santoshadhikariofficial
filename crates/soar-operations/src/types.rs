@@ -37,6 +37,9 @@ pub enum ResolveResult {
         pkg_name: String,
         repo_name: String,
         version: String,
+        /// The version the request names, when it is another release of the
+        /// installed package. `--force` replaces the install with it.
+        requested: Option<String>,
     },
 }
 
@@ -230,7 +233,8 @@ pub struct ApplyReport {
     pub installed_count: usize,
     pub updated_count: usize,
     pub removed_count: usize,
-    pub failed_count: usize,
+    /// Each package that did not install, update or uninstall, with why.
+    pub failed: Vec<FailedInfo>,
 }
 
 pub enum PrepareRunResult {

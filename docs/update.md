@@ -27,6 +27,22 @@ For example, update `7z` and `bat` together:
 soar update 7z bat
 ```
 
+When several projects publish the same name, use `family/name` to choose
+the installed package. You can also specify its installed version and repository:
+
+```sh
+soar update busybox/cat
+soar update --check busybox/cat@1.36.1:main
+```
+
+Soar selects the first package matching all the qualifiers. When several
+versions of that package are installed, it checks the active version unless
+you name a specific installed version. If none matches, a declaration in
+`soar.stav` can still supply a fresh install of the requested family.
+Soar does not select another installed family instead.
+For a local package, a family-qualified update also skips a download whose
+URL resolves to a different family.
+
 ## Update Options
 
 The `update` command supports the following options:
@@ -34,7 +50,7 @@ The `update` command supports the following options:
 | Option | Description |
 |--------|-------------|
 | `--ask` | Prompt for confirmation before updating each package |
-| `--keep` | Keep the current version (only refresh metadata) |
+| `--keep` | Install the update and retain older versions |
 | `--no-verify` | Skip checksum and signature verification |
 
 ### Ask for Confirmation
@@ -48,15 +64,27 @@ soar update <package> --ask
 
 Soar prompts for each package update so you can approve or skip it.
 
-### Keep Current Version
+### Keep Older Versions
 
-Use `--keep` to refresh package metadata without moving to a newer version:
+Use `--keep` to install the update alongside the previous version:
 
 ```sh
-soar update <package> --keep
+soar update bat --keep
 ```
 
-This updates the package database entry but maintains the currently installed version. It is useful for refreshing package information, re-verifying installations, and testing without version changes.
+When upgrading an active package, the new version normally takes its
+place. Soar leaves unrelated files in the command directory alone. To
+switch back, run [`soar use bat`](./use.md) and select the older version.
+Retained copies take up disk space and are not pinned by this option.
+A later upgrade without `--keep` can remove unpinned versions.
+
+Soar keeps distinct versions. A recipe or update feed can replace a build
+of the same version, for example after a change to the recipe's file layout.
+A repository update skips a version that is already installed.
+If the requested release is already installed and unchanged, updating
+leaves your active version alone. Use `soar use` to switch between them.
+
+To refresh repository metadata without installing anything, run `soar sync`.
 
 ### Skip Verification
 
@@ -81,6 +109,20 @@ soar update bat
 ```
 
 This updates `bat` to the latest version available in the repository it was installed from.
+
+Soar checks the installed family and package ID before comparing versions.
+If the repository drops one of those fields for every variant of that name,
+Soar can still update the package when the remaining information identifies
+a single variant. Several versions of that variant are fine. If the repository
+publishes only a different family or ID, or the match is ambiguous, Soar warns
+and skips the update. For example, an installed `b/tool` will not switch to
+`a/tool` when `b/tool` disappears.
+
+An older install may have a package ID and no recorded family. If the
+repository now lists several families without IDs, run `soar search tool`
+and check which project you want. Use `soar install --show tool` to select
+the intended variant. A `family/name` query cannot select an installed
+record with no family.
 
 ### Packages Installed From a URL
 
@@ -139,16 +181,18 @@ the blocks that changed, reusing the rest from the copy already on disk. The
 result is verified against the control file's checksums before it replaces the
 installed package.
 
+If you kept another version and the feed names it, Soar compares its
+checksum too. An unchanged copy stays available for `soar use`. A new
+build with the same version replaces that copy and becomes active.
+
 Where a release publishes a `.zsync` file beside the artifact, an update
 following that release uses it too.
 
 ## Profile Handling
 
-The update process respects the original installation profile. If a package was installed with a specific profile, updates maintain that profile setting.
-
-::: warning
-The profile flag has no effect on package installation path. Updates use the profile that was active at the time of installation.
-:::
+Repository updates use the profile recorded for the installation. A recipe
+can set its own profile in `soar.stav`. Changing it can move the installation
+to another package directory even when the recipe version stays the same.
 
 ## Cross-Repository Update Behavior
 
@@ -181,23 +225,31 @@ soar update bat
 
 When you update a package, Soar:
 
-1. Checks for newer versions in the source repository
-2. Verifies signatures and checksums (unless `--no-verify` is used)
-3. Downloads the new version
-4. Backs up the current installation
-5. Extracts the new version
-6. Updates symlinks and database entries
-7. Removes the old version (if successful)
-
-If installation fails at any step, soar restores the previous version from the backup, as described below.
+1. Checks for an update from the package's source.
+2. Downloads it and performs the applicable integrity checks.
+3. Installs the new files, updates command links and records the installation.
+4. Removes superseded unpinned versions after a successful upgrade unless you
+   requested `--keep`.
 
 ### Backup and Recovery
 
-Soar maintains a backup during each update. If an update fails, the previous version remains intact:
+An upgrade to a distinct version leaves the current installation in place
+while downloading the new one. For a replacement in the same directory,
+Soar sets the old files aside temporarily so it can restore them if the
+download fails. This temporary copy is discarded once the replacement is
+recorded. It is not a backup of application data or changes made by hooks.
 
-```sh
-soar update bat
-```
+Soar publishes manual page and enabled shell completion links only after
+it marks the package installed. A failure before that point leaves those
+links alone. A failed `post_install` hook does not undo a recorded install
+or its links.
+
+### Packages Changed Outside Soar
+
+Soar does not update a package whose files changed after Soar installed it,
+such as an AppImage that updated itself. An update could put an older build
+over the newer one. Soar shows a warning instead. See
+[Modified Packages](./health.md#modified-packages).
 
 ### Batch Updates
 
@@ -266,13 +318,13 @@ soar update ripgrep
 
 Updates only the `ripgrep` package.
 
-### Refresh Metadata Without Updating
+### Update All Packages and Retain Older Versions
 
 ```sh
 soar update --keep
 ```
 
-Updates package metadata in the database without changing installed versions.
+Installs available updates while keeping previous versions available for `soar use`.
 
 ### Move a Package to a Different Repository
 

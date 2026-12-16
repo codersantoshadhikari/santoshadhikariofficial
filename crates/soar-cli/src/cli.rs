@@ -89,7 +89,8 @@ pub enum RecipeAction {
         /// The root of the repository
         #[arg(long, default_value = ".", value_hint = ValueHint::DirPath)]
         root: std::path::PathBuf,
-        /// Treat what is not finished yet, such as a missing hash, as an error
+        /// Treat every warning, such as a missing hash or a stale interface, as an
+        /// error
         #[arg(long)]
         strict: bool,
         /// Packages to check, every package when none is given
@@ -419,7 +420,7 @@ pub enum Commands {
         #[arg(required = false, short, long)]
         yes: bool,
 
-        /// Remove all installed variants
+        /// Remove all installed variants matching the given selectors
         #[arg(required = false, long)]
         all: bool,
     },
@@ -431,7 +432,7 @@ pub enum Commands {
     /// Update packages
     #[clap(name = "update", visible_alias = "u", visible_alias = "upgrade")]
     Update {
-        /// Packages to update
+        /// Packages to update, by name or family/name@version:repo
         #[arg(required = false)]
         packages: Option<Vec<String>>,
 
@@ -572,11 +573,11 @@ pub enum Commands {
         #[arg(required = false, long)]
         extract_dir: Option<String>,
 
-        /// Skip existing download with same file
-        #[arg(required = false, long)]
+        /// Reuse matching files and resume partial downloads, even with --yes
+        #[arg(long, conflicts_with = "force_overwrite")]
         skip_existing: bool,
 
-        /// Overwrite existing download with same file
+        /// Replace existing downloads without prompting
         #[arg(required = false, long)]
         force_overwrite: bool,
 

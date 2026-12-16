@@ -59,6 +59,44 @@ pub fn remove_old_versions(
     force: bool,
     config: &Config,
 ) -> SoarResult<()> {
+    remove_old_versions_with(package, db, force, config, |_| {})
+}
+
+/// Like [`remove_old_versions`], notifying the caller only when a distinct
+/// old directory has been removed. A missing directory or a deleted row
+/// pointing to the newest install is not a command retirement.
+pub fn remove_old_versions_with(
+    package: &Package,
+    db: &DieselDatabase,
+    force: bool,
+    config: &Config,
+    removed: impl FnMut(&Path),
+) -> SoarResult<()> {
+    remove_versions(package, db, force, config, None, removed)
+}
+
+/// Removes only the superseded build identified by `old_id`. This keeps
+/// distinct older versions when a new layout or download replaces a build
+/// of the same version. As in [`remove_old_versions_with`], only removal
+/// of a distinct directory notifies the caller. Pinned builds are kept.
+pub fn remove_replaced_build(
+    package: &Package,
+    old_id: u64,
+    db: &DieselDatabase,
+    config: &Config,
+    removed: impl FnMut(&Path),
+) -> SoarResult<()> {
+    remove_versions(package, db, false, config, Some(old_id), removed)
+}
+
+fn remove_versions(
+    package: &Package,
+    db: &DieselDatabase,
+    force: bool,
+    config: &Config,
+    only: Option<u64>,
+    mut removed: impl FnMut(&Path),
+) -> SoarResult<()> {
     let Package {
         pkg_id,
         pkg_family,
@@ -67,7 +105,7 @@ pub fn remove_old_versions(
         ..
     } = package;
 
-    let (latest, old_packages) = db.with_conn(|conn| {
+    let (latest, mut old_packages) = db.with_conn(|conn| {
         CoreRepository::get_old_package_paths(
             conn,
             pkg_id.as_deref(),
@@ -78,6 +116,9 @@ pub fn remove_old_versions(
         )
     })?;
 
+    if let Some(id) = only {
+        old_packages.retain(|(old, ..)| u64::try_from(*old) == Ok(id));
+    }
     let packages_root = |profile: &str| -> SoarResult<PathBuf> {
         Ok(config.get_packages_path(Some(profile.to_string()))?)
     };
@@ -107,6 +148,7 @@ pub fn remove_old_versions(
                     installed_path.display()
                 ))
             })?;
+            removed(installed_path);
         }
         cleared.push(*id);
     }

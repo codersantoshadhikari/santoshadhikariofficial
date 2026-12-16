@@ -42,10 +42,10 @@ pub struct DownloadContext {
 
 impl DownloadContext {
     fn get_overwrite_mode(&self) -> OverwriteMode {
-        if self.force_overwrite || self.yes {
-            OverwriteMode::Force
-        } else if self.skip_existing {
+        if self.skip_existing {
             OverwriteMode::Skip
+        } else if self.force_overwrite || self.yes {
+            OverwriteMode::Force
         } else {
             OverwriteMode::Prompt
         }
@@ -308,11 +308,12 @@ async fn handle_oci_download(ctx: &DownloadContext, reference: &str) -> SoarResu
         cb(p);
     });
 
+    let mut attempt = dl.into_attempts();
     let mut retries = 0;
     let max_retries = 5;
 
     loop {
-        match dl.clone().execute() {
+        match attempt() {
             Ok(_) => {
                 info!("Download completed successfully");
                 break;
@@ -466,3 +467,7 @@ fn select_asset_interactively(assets: Vec<&Asset>) -> SoarResult<Asset> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "download_tests.rs"]
+mod tests;

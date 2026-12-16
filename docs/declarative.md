@@ -288,6 +288,12 @@ language, in `~/.config/soar/soar.stav`. Generate a starter file with:
 soar defpackages
 ```
 
+::: tip
+[Configuration Examples](./examples.md) has complete stav configurations,
+from a short package list to recipes made from data and packages built from
+source.
+:::
+
 A `packages.toml` beside `soar.stav` is still read while `soar.stav` declares
 no packages. If both declare packages, soar stops and asks you to keep one.
 `--packages` and `SOAR_PACKAGES_CONFIG` name another file, in stav or in TOML.
@@ -532,9 +538,27 @@ The `version_command` runs BEFORE installation for custom URL packages to:
 
 This is primarily useful for custom URL packages where the download URL needs the version number substituted, but the version isn't embedded in the URL you configure.
 
+### Choosing a Version
+
+In `soar.stav`, a version written in the package block or in the package list
+wins even without `pinned = true`. If that version is installed, soar skips
+the command. Otherwise, when `soar apply` or `soar update` resolves
+the package, the command must report that version. A single leading `v` is
+optional: `v1.2` matches `1.2`. A different version stops the plan before
+soar downloads the package or rewrites the lock. A command that reports
+`2` cannot supply a download for a declaration of `1`. If the command
+fails or provides no usable URL and no `url` is configured, Soar reports
+the unresolved package and continues with the others. A failed command
+never falls back to downloading the configured URL.
+
+To follow the command instead, omit `version` or use `"*"`. The lock then
+records the selected version for the next apply. In the deprecated
+`packages.toml`, soar writes back the installed version, so the command can
+still return a newer version.
+
 ### Output Format
 
-The `version_command` must output exactly 3 lines:
+The `version_command` outputs up to three lines:
 
 ```
 <remote_version>
@@ -706,6 +730,9 @@ pinned = true
 
 ## Complete Examples
 
+These examples are in TOML. For examples in stav, see
+[Configuration Examples](./examples.md).
+
 ::: code-group
 
 ```toml [Minimal]
@@ -869,6 +896,17 @@ To install all packages declared in your `soar.stav`:
 soar apply
 ```
 
+When a declared package is not found, or does not install, update or
+uninstall, soar still applies the other packages. It then names each failure
+with its reason and exits with status 1, so that scripts and CI can detect an
+incomplete apply. A dry run reports the packages it cannot find and exits with
+status 0.
+
+A declared package whose files changed after soar installed it, such as an
+AppImage that updated itself, stays as it is while its declaration does not
+change. Soar shows a warning for it. See
+[Modified Packages](./health.md#modified-packages).
+
 ### Apply Options
 
 | Option | Flag | Description |
@@ -889,7 +927,15 @@ soar apply --prune
 ```
 
 ::: warning
-The `--prune` flag will remove any installed packages not declared in your `soar.stav`. Make sure your configuration includes all packages you want to keep.
+`--prune` removes installed packages missing from the selected packages file.
+Declare every package you want to keep.
+
+When you change the repository or family of a package, Soar waits for the
+replacement before pruning the old installation. If the replacement cannot be
+resolved, the old installation stays out of the removal plan. If the download
+or installation fails, Soar skips the planned removal. Other undeclared
+packages can still be removed. Fix the reported problem and rerun
+`soar apply --prune` with the same packages file.
 :::
 
 ### Dry Run

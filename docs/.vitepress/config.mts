@@ -1,4 +1,9 @@
+import type { LanguageRegistration } from 'shiki'
 import { defineConfig } from 'vitepress'
+
+// A copy of the grammar in the docs of the stav repository. Copy it again
+// when stav changes its syntax.
+import stavGrammar from './stav.tmLanguage.json'
 
 const description =
   'Documentation for Soar, a fast, modern, bloat-free package manager for Linux. Install static binaries, AppImages, and portable packages across any distro.'
@@ -12,6 +17,10 @@ export default defineConfig({
     lastUpdated: true,
     appearance: 'dark',
     sitemap: { hostname: 'https://soar.qaidvoid.dev' },
+
+    markdown: {
+      languages: [{ ...stavGrammar, name: 'stav' } as unknown as LanguageRegistration],
+    },
 
     head: [
       ['link', { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml' }],
@@ -74,6 +83,7 @@ export default defineConfig({
           items: [
             { text: 'Overview', link: '/package-management' },
             { text: 'Declarative Packages', link: '/declarative' },
+            { text: 'Configuration Examples', link: '/examples' },
             { text: 'Install Packages', link: '/install' },
             { text: 'Remove Packages', link: '/remove' },
             { text: 'Update Packages', link: '/update' },

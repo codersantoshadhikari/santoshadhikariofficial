@@ -106,7 +106,7 @@ Filters narrow down the available assets. If multiple assets remain after filter
 
 | Option | Description |
 |--------|-------------|
-| `--skip-existing` | Skip download if the file already exists |
+| `--skip-existing` | Reuse matching files and resume partial downloads, even with `--yes` |
 | `--force-overwrite` | Overwrite existing files without prompting |
 | `--connections` | Positive number of connections per HTTP or OCI blob download (defaults to `download_concurrency`, or 8). More than one fetches parallel segments when the server supports ranges and supplies a strong ETag; `1` streams a single response. Resuming also requires a strong ETag. OCI manifest layers use separate single-stream downloads |
 
@@ -284,6 +284,50 @@ soar download --ghcr pkgforge/soar:v1.0.0
 soar download --ghcr pkgforge/soar:alpine --ghcr pkgforge/soar:slim
 ```
 
+For an image tag, Soar uses the last component of each selected layer's
+title as its filename. If two layers would use the same name, choose one
+with a filter. Soar checks existing files and asks about mismatches in
+manifest order before starting any layer downloads, even in parallel.
+Answering `n`, closing stdin or using `--skip-existing` keeps a
+mismatched file and reports an error. Matching files are reused. Use
+`--force-overwrite` to fetch replacements without prompting. Soar verifies
+each replacement before publishing it, so a failed transfer or digest
+check leaves the original file intact. Replacements keep the file's
+ordinary permission bits. Completed ELF binaries get mode `0755`.
+
+With `--extract`, extracted files do not replace existing files unless you
+use `--force-overwrite`. With it, they replace existing files and symbolic
+links of the same name. Soar replaces a link itself and never writes
+through it. Extraction still stops if a file and a directory share a name
+or if a file would replace one of the image's layer files.
+
+Soar stages each layer in a private directory beside its destination.
+After a network interruption it can save a checkpoint at the destination
+for a new layer or extend a matching partial download. A checkpoint does
+not identify an image. If the new layer would change any byte of the
+partial file, Soar keeps that file and reports an error. Choose a new
+output directory or use `--force-overwrite` to start over.
+
+Abrupt termination can leave a hidden `.tmp*` staging directory behind.
+Soar resumes only from a checkpoint at the destination. A new layer that
+was still in staging starts over.
+
+For a single blob named by digest (`owner/image@sha256:…`), Soar checks
+the file against that digest before reporting success. Answering `n`, closing
+stdin at the prompt, or using `--skip-existing` keeps an existing file
+in place. A mismatch reports an error without deleting that file. Soar removes
+a newly downloaded blob that fails its digest check. When you approve a
+replacement or force it, Soar checks the new blob's SHA-256 digest before
+replacing the old file. If a transfer fails temporarily, an automatic retry
+reuses your confirmation only for the same unchanged file. If that file
+changes, the retry stops. Use a file for this download, since `-o -` cannot
+be verified.
+
+Soar records interrupted transfers using extended attributes. Without a
+checkpoint, `--skip-existing` treats a partial blob as an existing file, even
+on an automatic retry. If your filesystem cannot store these attributes,
+choose a new output path to retry without replacing the partial file.
+
 ::: info Automatic retry
 GHCR downloads automatically retry on rate limits (HTTP 429) or network errors, up to 5 attempts with 5-second delays.
 :::
@@ -435,7 +479,24 @@ soar download https://example.com/file.tar.gz -o myfile.tar.gz --extract --extra
 
 ### Skip Existing Files
 
-When a target file already exists, soar prompts you to choose by default. Pass `--skip-existing` to skip it instead, which is useful when re-running download scripts. An existing file is only skipped when its checksum still matches; a partial download is resumed rather than skipped.
+By default, Soar asks before replacing a file. With `--skip-existing`,
+Soar reuses a matching file and resumes a partial download from its
+checkpoint when possible.
+
+For ordinary HTTP downloads, Soar checks the expected checksum when
+available. Otherwise it compares the file size with the size reported by
+the server. Equal sizes do not guarantee equal contents. If the file does
+not match or the size is unavailable, Soar downloads a replacement beside
+the existing file. A staged replacement keeps a regular file's ordinary
+permission bits, without setuid, setgid or sticky bits. Completed ELF
+binaries get mode `0755`. A failed transfer or checksum check leaves the
+original in place. With `--extract`, extracting that replacement stops on a
+file collision. OCI downloads use the digest rules described above.
+
+Staged HTTP and direct blob replacements do not resume across attempts.
+If Soar is killed, a private `.tmp*` staging directory can remain beside
+the file. A usable checkpoint at the output path still lets you resume
+in place without a prompt unless you force a fresh download.
 
 ```sh
 # Skip files that already exist
@@ -447,7 +508,19 @@ soar download --github pkgforge/soar --regex 'linux' --skip-existing
 
 ### Force Overwrite
 
-Overwrite existing files without prompting:
+Use `--force-overwrite` to start over without prompting. It cannot be
+combined with `--skip-existing`.
+
+For HTTP and direct OCI blobs, answering `y`, using `--force-overwrite` or
+allowing replacement with `--yes` keeps the old file in place until the
+new download, required checks and any requested HTTP extraction succeed.
+This needs space for both files. The replacement keeps a regular file's
+ordinary permission bits, except that ELF binaries get mode `0755`.
+With `--extract`, extracted files replace existing files and symbolic links
+of the same name, so you can extract a new release over an old one. Soar
+replaces a link itself and never writes through it. Extraction stops if a
+file and a directory share a name or if a file would replace the downloaded
+archive itself.
 
 ```sh
 # Force overwrite
@@ -459,7 +532,9 @@ soar download https://example.com/file.tar.gz --extract --force-overwrite
 
 ### Non-Interactive Mode
 
-Skip all confirmation prompts with `--yes`. When multiple assets match your filters, `--yes` automatically downloads the first matching asset instead of showing an interactive selection:
+`--yes` selects the first matching asset and allows overwrites without
+prompting. Add `--skip-existing` to keep automatic selection while still
+checking existing downloads for reuse:
 
 ```sh
 # Download without confirmation

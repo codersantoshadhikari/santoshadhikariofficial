@@ -16,12 +16,16 @@ pub struct ServeOptions {
     /// Send no `Accept-Ranges` header and answer range requests with the
     /// whole body, as a server without range support would.
     pub ignore_ranges: bool,
+    /// Answer a range request only when If-Range matches the strong ETag.
+    pub require_if_range: bool,
     /// Send `Accept-Ranges: bytes` but still answer range requests with the
     /// whole body, as a misbehaving server would.
     pub lie_about_ranges: bool,
     /// Close the connection mid-body once this many bytes of it are out, as
     /// an interrupted transfer would.
     pub close_after_bytes: Option<usize>,
+    /// Interrupt the first GET only, then serve a retry normally.
+    pub close_first_get_after: Option<usize>,
     /// Close any range request whose start offset lies at or within the
     /// second field's bytes after a multiple of the first, then serve the
     /// rest whole, as a link that repeatedly cuts the first stretch of every
@@ -43,8 +47,10 @@ impl Default for ServeOptions {
         Self {
             etag: Some("\"test-etag\"".into()),
             ignore_ranges: false,
+            require_if_range: false,
             lie_about_ranges: false,
             close_after_bytes: None,
+            close_first_get_after: None,
             truncate_periodic: None,
             oversend: None,
             refuse_head: false,
@@ -115,17 +121,22 @@ fn respond(
             }
         }
     }
-    requests
-        .lock()
-        .unwrap()
-        .push(format!("{method} {path} range={range:?}"));
+    let close_after = {
+        let mut requests = requests.lock().unwrap();
+        let first_get = options.close_first_get_after.filter(|_| {
+            method == "GET" && !requests.iter().any(|request| request.starts_with("GET "))
+        });
+        requests.push(format!("{method} {path} range={range:?}"));
+        first_get.or(options.close_after_bytes)
+    };
 
     if options.refuse_head && method == "HEAD" {
         // Dropping the stream without a response is the refusal.
         return;
     }
 
-    let range_honored = !options.ignore_ranges
+    let range_honored = (!options.require_if_range || if_range.is_some())
+        && !options.ignore_ranges
         && !options.lie_about_ranges
         && if_range
             .as_deref()
@@ -193,7 +204,7 @@ fn respond(
         // Dropping the stream here is the interruption.
         return;
     }
-    match options.close_after_bytes {
+    match close_after {
         Some(limit) if limit < body.len() => {
             let _ = stream.write_all(&body[..limit]);
             // Dropping the stream here is the interruption.
