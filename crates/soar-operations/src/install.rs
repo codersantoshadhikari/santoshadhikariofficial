@@ -24,12 +24,12 @@ use soar_core::{
     },
     error::{ErrorContext, SoarError},
     package::{
-        install::{InstallMarker, InstallTarget, PackageInstaller},
+        install::{InstallMarker, InstallTarget, PackageInstaller, holds_resumable_download},
         local::LocalPackage,
         onelf_sets,
         query::PackageQuery,
-        remove::make_tree_writable,
-        update::{remove_old_versions, remove_old_versions_with, remove_replaced_build},
+        remove::{make_tree_writable, remove_install_links},
+        update::{remove_old_versions_with, remove_replaced_build},
         url::UrlPackage,
     },
 };
@@ -57,7 +57,7 @@ use crate::{
     progress::{create_progress_bridge, next_op_id},
     utils::{
         PendingCommands, has_desktop_integration, installed_identity, link_commands,
-        link_shared_files, remove_stale_links, retire_commands,
+        link_shared_files, remove_stale_links, retire_commands, with_command_slots,
     },
 };
 
@@ -263,6 +263,12 @@ fn resolve_synthetic_target(
         })?
         .into_iter()
         .map(Into::into)
+        .filter(|ip: &InstalledPackage| {
+            match (&ip.pkg_family, &package.pkg_family) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (a, b) => a == b,
+            }
+        })
         .collect();
 
     // Releases of one URL share a family, and old ones can stay installed.
@@ -272,21 +278,21 @@ fn resolve_synthetic_target(
         .iter()
         .filter(|ip| ip.is_installed)
         .min_by_key(|ip| {
-            let same_family = ip.pkg_family == package.pkg_family;
             (
                 ip.download_url.as_deref() != Some(package.download_url.as_str()),
-                !(same_family && ip.version == package.version),
-                !same_family,
+                ip.version != package.version,
                 ip.unlinked,
             )
         });
+    if let Some(installed) = installed_pkg {
+        package.pkg_family = installed.pkg_family.clone();
+    }
 
     let same_identity = |ip: &InstalledPackage| {
-        ip.pkg_family == package.pkg_family
-            && match (&ip.pkg_id, &package.pkg_id) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                (a, b) => a == b,
-            }
+        match (&ip.pkg_id, &package.pkg_id) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (a, b) => a == b,
+        }
     };
 
     if let Some(installed) = installed_pkg
@@ -904,15 +910,11 @@ fn cleanup(
         return Ok(());
     }
     let clean = || {
-        if mode != InstallMode::Install {
-            // A new layout of the same version has the same identity.
-            // Recording did not unlink its predecessor, but cleanup can
-            // still remove that directory while a command is shadowed.
-            let bin = config.get_bin_path()?;
-            remove_old_versions_with(pkg, db, false, config, |dir| retire_commands(&bin, dir))?;
-        } else {
-            remove_old_versions(pkg, db, false, config)?;
-        }
+        // A new layout of the same version has the same identity.
+        // Recording did not unlink its predecessor, but cleanup can still
+        // remove that directory while a command is shadowed.
+        let bin = config.get_bin_path()?;
+        remove_old_versions_with(pkg, db, false, config, |dir| retire_commands(&bin, dir))?;
         if let Some(existing) = &target.existing_install {
             remove_stale_links(&config.get_bin_path()?, Path::new(&existing.installed_path));
         }
@@ -1141,7 +1143,11 @@ async fn install_single_package(
             ip.is_installed
                 && ip.pkg_family.as_deref() == pkg.pkg_family.as_deref()
                 && Some(u64::from(ip.id.unsigned_abs()))
-                    != target.existing_install.as_ref().map(|e| e.id)
+                    != target
+                        .existing_install
+                        .as_ref()
+                        .filter(|e| e.is_installed)
+                        .map(|e| e.id)
         });
 
     if freshly_installed.is_some() {
@@ -1208,12 +1214,24 @@ async fn install_single_package(
     let portable = portable_paths(target, cli_portable, config)?;
     target.validate_post_install_sandbox(config)?;
 
+    let owns_dir = !install_dir.exists()
+        || InstallMarker::read_from_dir(&install_dir).is_some_and(|m| m.matches_package(pkg))
+        || existing.is_some_and(|e| is_same_path(Path::new(&e.installed_path), &install_dir));
+    if !owns_dir {
+        return Err(SoarError::Custom(format!(
+            "{} already exists and was not created by soar. Move it away and try again",
+            install_dir.display()
+        )));
+    }
+
     let should_cleanup = if let Some(ref existing) = target.existing_install {
         if existing.is_installed {
             true
         } else {
             match InstallMarker::read_from_dir(&install_dir) {
-                Some(marker) => !marker.matches_package(pkg),
+                Some(marker) => {
+                    !marker.matches_package(pkg) || !holds_resumable_download(&install_dir)
+                }
                 None => true,
             }
         }
@@ -1224,13 +1242,9 @@ async fn install_single_package(
     let replaced = target.existing_install.as_ref().filter(|e| e.is_installed);
     // Every publisher in an apply or update batch shares the journal.
     // Even a target without a family can retire a hidden command. An install
-    // beside kept versions replaces no install that would put back the
-    // command it takes.
-    let mut pending_commands =
-        (mode != InstallMode::Install || target.keep_others).then(PendingCommands::default);
-    let mut kept_links = replaced
-        .filter(|_| pending_commands.is_none())
-        .map(|e| KeptLinks::new(&bin_dir, Path::new(&e.installed_path), &install_dir));
+    // beside kept versions or another family replaces no install that would
+    // put back the command it takes.
+    let journaled = mode != InstallMode::Install || target.keep_others || replaced.is_none();
     let mut set_aside = None;
     if replaced.is_some() {
         set_aside = SetAside::new(&install_dir, core_db.clone())?;
@@ -1277,6 +1291,13 @@ async fn install_single_package(
         op_id,
     )
     .await?;
+    let mut pending_install = set_aside
+        .is_none()
+        .then(|| PendingInstall::new(&install_dir, core_db.clone(), config.clone()));
+    let mut kept_links = replaced
+        .filter(|_| !journaled)
+        .map(|e| KeptLinks::new(&bin_dir, Path::new(&e.installed_path), &install_dir));
+    let mut pending_commands = journaled.then(PendingCommands::default);
 
     let downloaded_checksum = installer.download_package().await?;
 
@@ -1383,9 +1404,18 @@ async fn install_single_package(
         target.arch_map.as_ref(),
         pkg.files.as_deref(),
         pending_commands.as_mut(),
+        true,
     )?;
 
-    let portable_links = if !unlinked || has_desktop_integration(pkg, ctx.config()) {
+    let integrable = !symlinks.is_empty() || install_dir.join(&pkg.pkg_name).is_file();
+    if !integrable && portable != PortableConfig::default() {
+        return Err(SoarError::Custom(format!(
+            "{}: portable setup needs a linked command",
+            pkg.pkg_name
+        )));
+    }
+    let portable_links = if integrable && (!unlinked || has_desktop_integration(pkg, ctx.config()))
+    {
         events.emit(SoarEvent::Installing {
             op_id,
             pkg_name: pkg.pkg_name.clone(),
@@ -1450,9 +1480,9 @@ async fn install_single_package(
 
     installer.keep_downloaded_checksum(downloaded_checksum);
 
-    if pending_commands.is_some() {
-        installer.on_command_retirement(retire_commands);
-    }
+    // Another target's journal can still hold a command of an install this
+    // record deactivates.
+    installer.on_command_retirement(retire_commands);
     let recorded = installer
         .record(
             unlinked,
@@ -1473,6 +1503,9 @@ async fn install_single_package(
         }
         if let Some(set_aside) = set_aside.take() {
             set_aside.discard();
+        }
+        if let Some(pending_install) = pending_install.as_mut() {
+            pending_install.done = true;
         }
         if let Some(kept_links) = kept_links.as_mut() {
             kept_links.done = true;
@@ -1685,20 +1718,80 @@ impl Drop for SetAside {
                 self.aside.display()
             );
         }
-        let forgotten = self.db.with_conn(|conn| {
-            for pending in CoreRepository::list_broken(conn)? {
-                if is_same_path(Path::new(&pending.installed_path), &self.dir) {
-                    CoreRepository::delete(conn, pending.id)?;
-                }
-            }
-            Ok(())
-        });
-        if let Err(err) = forgotten {
+        forget_pending(&self.db, &self.dir);
+    }
+}
+
+/// The directory and pending record of an install into a directory that held
+/// nothing, or only an unfinished install of the same package. Dropped before
+/// the install is recorded, it removes both, and the links into the
+/// directory, so a failed install leaves nothing behind. A download that a
+/// retry can resume is kept with its record.
+struct PendingInstall {
+    dir: PathBuf,
+    db: DieselDatabase,
+    config: Config,
+    done: bool,
+}
+
+impl PendingInstall {
+    fn new(dir: &Path, db: DieselDatabase, config: Config) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            db,
+            config,
+            done: false,
+        }
+    }
+}
+
+impl Drop for PendingInstall {
+    fn drop(&mut self) {
+        if self.done || holds_resumable_download(&self.dir) {
+            return;
+        }
+        let Ok(rows) = self.db.with_conn(CoreRepository::list_all) else {
+            return;
+        };
+        if rows
+            .iter()
+            .any(|row| row.is_installed && is_same_path(Path::new(&row.installed_path), &self.dir))
+        {
+            return;
+        }
+        if let Err(err) = with_command_slots(|| remove_install_links(&self.config, &self.dir, None))
+        {
             warn!(
-                "could not forget the failed install at {}: {err}",
+                "could not remove the links into {}: {err}",
                 self.dir.display()
             );
         }
+        if self.dir.exists() {
+            make_tree_writable(&self.dir);
+            if let Err(err) = fs::remove_dir_all(&self.dir) {
+                warn!("could not remove {}: {err}", self.dir.display());
+                return;
+            }
+        }
+        forget_pending(&self.db, &self.dir);
+    }
+}
+
+/// Deletes the records of unfinished installs into `dir`.
+fn forget_pending(db: &DieselDatabase, dir: &Path) {
+    let forgotten = db.with_conn(|conn| {
+        for pending in CoreRepository::list_broken(conn)? {
+            if is_same_path(Path::new(&pending.installed_path), dir) {
+                CoreRepository::delete(conn, pending.id)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(err) = forgotten {
+        warn!(
+            "could not forget the failed install at {}: {err}",
+            dir.display()
+        );
     }
 }
 

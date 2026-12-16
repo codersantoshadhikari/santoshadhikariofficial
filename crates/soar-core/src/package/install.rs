@@ -12,7 +12,7 @@ use std::{
 use jiff::Timestamp;
 use serde_json::json;
 use soar_config::{
-    config::Config,
+    config::{Config, get_current_profile},
     packages::{BinaryMapping, BuildConfig, PackageHooks, SandboxConfig},
 };
 use soar_db::{
@@ -25,7 +25,7 @@ use soar_dl::{
     filter::Filter,
     oci::OciDownload,
     types::{OverwriteMode, Progress},
-    xattr::read_usable_resume,
+    xattr::{can_resume, read_usable_resume},
 };
 use soar_events::{BuildStage, EventSinkHandle, InstallStage, OperationId, SoarEvent};
 use soar_utils::{
@@ -568,6 +568,12 @@ fn walk_dir_files(dir: &Path, skip: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Whether `dir` holds a download that a retry can resume, which makes a
+/// failed install there worth keeping.
+pub fn holds_resumable_download(dir: &Path) -> bool {
+    walk_dir_files(dir, dir).iter().any(|path| can_resume(path))
+}
+
 /// Find a listed source among the extracted files.
 ///
 /// An empty source means the artifact is itself the file, which is the case for
@@ -758,6 +764,7 @@ pub struct PackageInstaller {
     events: EventSinkHandle,
     retire_commands: Option<fn(&Path, &Path)>,
     op_id: OperationId,
+    profile: String,
 }
 
 /// A zsync feed and the installed copy to rebuild the new artifact from.
@@ -780,6 +787,7 @@ pub struct InstallTarget {
     /// Install beside the package's other versions instead of replacing
     /// them, as asking for a version by name does.
     pub keep_others: bool,
+    /// The profile to install into. Unset means the current profile.
     pub profile: Option<String>,
     pub portable: Option<String>,
     pub portable_home: Option<String>,
@@ -838,7 +846,7 @@ impl PackageInstaller {
             install_dir = %install_dir.display(),
             "creating package installer"
         );
-        let profile = config.default_profile.clone();
+        let profile = target.profile.clone().unwrap_or_else(get_current_profile);
 
         if let Some(ref extract_root) = target.extract_root {
             validate_relative_path(extract_root, "extract_root")?;
@@ -870,21 +878,9 @@ impl PackageInstaller {
             "checking for pending install"
         );
 
-        let needs_new_record = if has_pending {
+        if has_pending {
             trace!("resuming existing pending install");
-            false
         } else {
-            match &target.existing_install {
-                None => true,
-                Some(existing) => {
-                    existing.version != package.version
-                        || existing.is_installed
-                        || Path::new(&existing.installed_path) != install_dir
-                }
-            }
-        };
-
-        if needs_new_record {
             trace!(
                 "inserting new package record for version {}",
                 package.version
@@ -957,6 +953,7 @@ impl PackageInstaller {
             integrate: target.integrate,
             events,
             op_id,
+            profile,
         })
     }
 
@@ -1757,6 +1754,7 @@ impl PackageInstaller {
                 checksum,
                 &installed_date,
                 &installed_path,
+                &self.profile,
             )
         })?;
 

@@ -636,13 +636,39 @@ fn a_new_release_url_is_offered_as_a_replacement() {
         ),
         None
     );
-    assert_eq!(
-        requested_by(
-            &db,
-            "https://other.example.com/beeper-4.3.340-x86_64.AppImage"
-        ),
-        None
+}
+
+#[test]
+fn a_url_of_another_family_installs_as_its_own_package() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    installed_from(&db, "https://dl.example.com/dl/download?file=a");
+    installed_from(
+        &db,
+        "https://dl.example.com/owner/hello/releases/download/v1.0.0/hello",
     );
+
+    for url in [
+        "https://dl.example.com/dl/download?file=b",
+        "https://dl.example.com/other/proj/9.9.9/hello",
+        "https://other.example.com/hello",
+    ] {
+        let package = UrlPackage::from_url(url, None, None, None, None)
+            .unwrap()
+            .to_package();
+        for keep in [false, true] {
+            let options = InstallOptions {
+                keep,
+                ..Default::default()
+            };
+            let ResolveResult::Resolved(targets) =
+                resolve_synthetic_target(&db, package.clone(), &options).unwrap()
+            else {
+                panic!("{url} was taken for an installed package");
+            };
+            assert!(targets[0].existing_install.is_none(), "{url}");
+        }
+    }
 }
 
 #[test]
@@ -795,6 +821,56 @@ fn a_release_under_another_package_id_is_not_offered_as_a_replacement() {
         panic!("the install under the same package id was not found");
     };
     assert_eq!(requested.as_deref(), Some("4.3.340"));
+}
+
+#[test]
+fn a_family_differing_only_in_case_is_the_same_package() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    for (family, version, unlinked) in [("Owner.Tool", "0.9", true), ("OWNER.TOOL", "1.0", false)] {
+        db.with_conn(|conn| {
+            CoreRepository::insert(
+                conn,
+                &soar_db::models::core::NewPackage {
+                    repo_name: "local",
+                    pkg_name: "tool",
+                    pkg_family: Some(family),
+                    version,
+                    installed_path: "/packages/tool",
+                    installed_date: "2026-06-05 00:00:00",
+                    profile: "default",
+                    is_installed: true,
+                    unlinked,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    }
+    let package = Package {
+        pkg_name: "tool".to_owned(),
+        pkg_family: Some("owner.tool".to_owned()),
+        repo_name: "local".to_owned(),
+        version: "1.0".to_owned(),
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        resolve_synthetic_target(&db, package.clone(), &InstallOptions::default()).unwrap(),
+        ResolveResult::AlreadyInstalled { .. }
+    ));
+    let options = InstallOptions {
+        force: true,
+        keep: true,
+        ..Default::default()
+    };
+    let ResolveResult::Resolved(targets) =
+        resolve_synthetic_target(&db, package, &options).unwrap()
+    else {
+        panic!("a forced install was not resolved");
+    };
+    assert_eq!(targets[0].package.pkg_family.as_deref(), Some("OWNER.TOOL"));
+    assert_eq!(targets[0].existing_install.as_ref().unwrap().version, "1.0");
 }
 
 #[test]
@@ -1027,6 +1103,15 @@ fn keeping_asks_for_the_version_being_installed() {
 
 #[tokio::test]
 async fn a_failed_kept_install_leaves_the_working_command() {
+    a_failed_install_leaves_the_working_command(true, None).await;
+}
+
+#[tokio::test]
+async fn a_failed_install_of_another_family_leaves_the_working_command() {
+    a_failed_install_leaves_the_working_command(false, Some("other")).await;
+}
+
+async fn a_failed_install_leaves_the_working_command(keep_others: bool, pkg_family: Option<&str>) {
     let root = tempfile::tempdir().unwrap();
     let bin = root.path().join("bin");
     let packages = root.path().join("packages");
@@ -1051,12 +1136,13 @@ async fn a_failed_kept_install_leaves_the_working_command() {
             pkg_name: "tool".into(),
             version: "2.0".into(),
             repo_name: "local".into(),
+            pkg_family: pkg_family.map(Into::into),
             download_url: format!("file://{}", source.display()),
             desktop_integration: Some(false),
             ..Default::default()
         },
         profile: Some("default".into()),
-        keep_others: true,
+        keep_others,
         portable_home: Some(not_a_dir.display().to_string()),
         ..Default::default()
     };
@@ -1075,6 +1161,132 @@ async fn a_failed_kept_install_leaves_the_working_command() {
 
     assert!(result.is_err(), "the install was expected to fail");
     assert_eq!(fs::read_link(bin.join("tool")).unwrap(), old.join("tool"));
+}
+
+#[tokio::test]
+async fn a_reinstall_retires_the_commands_another_install_shadows() {
+    a_shadowed_command_is_retired_by_a_reinstall_beside("2.0").await;
+}
+
+#[tokio::test]
+async fn a_new_layout_of_a_version_retires_the_commands_another_install_shadows() {
+    a_shadowed_command_is_retired_by_a_reinstall_beside("1.0").await;
+}
+
+async fn a_shadowed_command_is_retired_by_a_reinstall_beside(active_version: &str) {
+    let elf = || {
+        let mut bytes = [0u8; 809];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes
+    };
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    let packages = root.path().join("packages");
+    let source = root.path().join("tool");
+    let package = Package {
+        pkg_name: "tool".into(),
+        version: "1.0".into(),
+        repo_name: "local".into(),
+        download_url: format!("file://{}", source.display()),
+        desktop_integration: Some(false),
+        ..Default::default()
+    };
+    let old = packages.join(install_dir_name(&package));
+    let active = packages.join(format!("tool-{active_version}-abc"));
+    let shadow = packages.join("legacy-1.0-abc");
+    let mut rows = vec![(active_version, &active, false)];
+    if active_version != "1.0" {
+        rows.push(("1.0", &old, true));
+    }
+    for (dir, name) in [(&old, "tool"), (&active, "legacy"), (&shadow, "legacy")] {
+        if rows.iter().any(|(_, row, _)| *row == dir) || *dir == shadow {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), elf()).unwrap();
+        }
+    }
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(active.join("legacy"), bin.join("legacy")).unwrap();
+    fs::write(&source, elf()).unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    for (version, dir, unlinked) in rows {
+        let path = dir.display().to_string();
+        db.with_conn(|conn| {
+            CoreRepository::insert(
+                conn,
+                &soar_db::models::core::NewPackage {
+                    repo_name: "local",
+                    pkg_name: "tool",
+                    version,
+                    installed_path: &path,
+                    installed_date: "2026-06-05 00:00:00",
+                    profile: "default",
+                    is_installed: true,
+                    unlinked,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    }
+    let existing_install: Option<InstalledPackage> = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(
+                conn,
+                None,
+                Some("tool"),
+                None,
+                Some("1.0"),
+                None,
+                None,
+                None,
+                None,
+            )
+        })
+        .unwrap()
+        .into_iter()
+        .map(Into::into)
+        .next();
+    let mut config = Config::default_config_for_mode(&["none"], false);
+    config.bin_path = Some(bin.display().to_string());
+    config.profile.get_mut("default").unwrap().packages_path = Some(packages.display().to_string());
+    let target = InstallTarget {
+        package,
+        existing_install,
+        profile: Some("default".into()),
+        ..Default::default()
+    };
+    let ctx = SoarContext::new(config, Arc::new(soar_events::NullSink));
+    let mut shadowing = PendingCommands::default();
+    link_commands(
+        &shadow,
+        &bin,
+        None,
+        "legacy",
+        "1.0",
+        None,
+        None,
+        None,
+        None,
+        Some(&mut shadowing),
+        false,
+    )
+    .unwrap();
+
+    install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+    cleanup(InstallMode::Install, &target, &db, &ctx).unwrap();
+    drop(shadowing);
+
+    assert!(!bin.join("legacy").is_symlink());
 }
 
 #[test]
@@ -1697,4 +1909,575 @@ fn an_undated_commit_hash_ranks_below_dated_ones() {
         build("639a8dfb4", Some("2026-12-02T07:45:22Z")),
     ];
     assert_eq!(newest_version(builds), ["639a8dfb4"]);
+}
+
+/// A local install of `tool` at `version`, from a file whose checksum is not
+/// `bsum` unless `bsum` is `None`.
+fn local_tool(root: &Path, version: &str, bsum: Option<&str>) -> (SoarContext, InstallTarget) {
+    let bin = root.join("bin");
+    let packages = root.join("packages");
+    let source = root.join("tool");
+    fs::create_dir_all(&bin).unwrap();
+    let mut elf = [0u8; 809];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    fs::write(&source, elf).unwrap();
+    let mut config = Config::default_config_for_mode(&["none"], false);
+    config.bin_path = Some(bin.display().to_string());
+    config.profile.get_mut("default").unwrap().packages_path = Some(packages.display().to_string());
+    let target = InstallTarget {
+        package: Package {
+            pkg_name: "tool".into(),
+            version: version.into(),
+            repo_name: "local".into(),
+            download_url: format!("file://{}", source.display()),
+            bsum: bsum.map(Into::into),
+            desktop_integration: Some(false),
+            ..Default::default()
+        },
+        profile: Some("default".into()),
+        ..Default::default()
+    };
+    let ctx = SoarContext::new(config, Arc::new(soar_events::NullSink));
+    (ctx, target)
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+const WRONG_BSUM: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[tokio::test]
+async fn a_failed_install_leaves_no_record_or_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, target) = local_tool(root.path(), "1.0", Some(WRONG_BSUM));
+
+    let result = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await;
+
+    assert!(result.is_err(), "the install was expected to fail");
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
+    assert_eq!(
+        entries(&root.path().join("packages")),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_update_leaves_only_the_working_install() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("packages/tool-1.0-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("tool"), "old").unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let path = old.display().to_string();
+    db.with_conn(|conn| {
+        CoreRepository::insert(
+            conn,
+            &soar_db::models::core::NewPackage {
+                repo_name: "local",
+                pkg_name: "tool",
+                version: "1.0",
+                installed_path: &path,
+                installed_date: "2026-12-16 00:00:00",
+                profile: "default",
+                is_installed: true,
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let existing: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into();
+    let (ctx, mut target) = local_tool(root.path(), "2.0", Some(WRONG_BSUM));
+    target.existing_install = Some(existing);
+
+    let result = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Update,
+    )
+    .await;
+
+    assert!(result.is_err(), "the update was expected to fail");
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 1);
+    assert_eq!(pending_count(&db), 0);
+    assert_eq!(entries(&root.path().join("packages")), vec![old.clone()]);
+    assert_eq!(fs::read_to_string(old.join("tool")).unwrap(), "old");
+}
+
+/// A failed install with a partial download and the given checkpoint ETag.
+/// Returns `None` where the filesystem cannot store a checkpoint.
+fn fail_with_checkpoint(
+    etag: Option<&str>,
+) -> Option<(tempfile::TempDir, PathBuf, DieselDatabase)> {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("foo-1.0-abc");
+    fs::create_dir(&dir).unwrap();
+    let partial = dir.join("foo");
+    fs::write(&partial, "part").unwrap();
+    let resume = soar_dl::types::ResumeInfo {
+        downloaded: 4,
+        total: 8,
+        etag: etag.map(String::from),
+        last_modified: None,
+        segments: None,
+    };
+    if let Err(err) = soar_dl::xattr::write_resume(&partial, &resume) {
+        eprintln!("skipping: no extended attributes here: {err}");
+        return None;
+    }
+    let db = pending_at(root.path(), &dir);
+
+    let config = Config::default_config_for_mode(&["none"], false);
+    drop(PendingInstall::new(&dir, db.clone(), config));
+    Some((root, dir, db))
+}
+
+#[test]
+fn a_failed_install_keeps_a_download_it_can_resume() {
+    let Some((_root, dir, db)) = fail_with_checkpoint(Some("\"v1\"")) else {
+        return;
+    };
+    assert_eq!(fs::read_to_string(dir.join("foo")).unwrap(), "part");
+    assert_eq!(pending_count(&db), 1);
+}
+
+#[test]
+fn a_failed_install_drops_a_checkpoint_without_a_strong_etag() {
+    for etag in [None, Some("W/\"v1\"")] {
+        let Some((_root, dir, db)) = fail_with_checkpoint(etag) else {
+            return;
+        };
+        assert!(!dir.exists(), "{etag:?}");
+        assert_eq!(pending_count(&db), 0, "{etag:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_retry_with_nothing_to_resume_starts_over() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let dir = root
+        .path()
+        .join("packages")
+        .join(install_dir_name(&target.package));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("leftover"), "from the failed attempt").unwrap();
+    let marker = InstallMarker {
+        pkg_id: None,
+        version: "1.0".into(),
+        bsum: None,
+    };
+    fs::write(
+        dir.join(INSTALL_MARKER_FILE),
+        serde_json::to_string(&marker).unwrap(),
+    )
+    .unwrap();
+    let path = dir.display().to_string();
+    db.with_conn(|conn| {
+        CoreRepository::insert(
+            conn,
+            &soar_db::models::core::NewPackage {
+                repo_name: "local",
+                pkg_name: "tool",
+                version: "1.0",
+                installed_path: &path,
+                installed_date: "2026-12-16 00:00:00",
+                profile: "default",
+                is_installed: false,
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let existing: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into();
+    target.existing_install = Some(existing);
+
+    install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+
+    assert!(!dir.join("leftover").exists());
+    assert!(dir.join("tool").is_file());
+}
+
+#[tokio::test]
+async fn a_failed_install_removes_the_command_it_linked() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let mut appimage = [0u8; 809];
+    appimage[..4].copy_from_slice(b"\x7fELF");
+    appimage[8..11].copy_from_slice(b"AI\x02");
+    fs::write(root.path().join("tool"), appimage).unwrap();
+    let not_a_dir = root.path().join("home");
+    fs::write(&not_a_dir, "a file").unwrap();
+    target.portable_home = Some(not_a_dir.display().to_string());
+
+    let result = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await;
+
+    assert!(result.is_err(), "the install was expected to fail");
+    assert!(root.path().join("bin/tool").symlink_metadata().is_err());
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
+    assert_eq!(
+        entries(&root.path().join("packages")),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(fs::read_to_string(&not_a_dir).unwrap(), "a file");
+}
+
+#[tokio::test]
+async fn a_file_soar_does_not_own_leaves_the_install_without_that_command() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    target.package.files = Some(vec![soar_db::models::types::PackageFile {
+        source: String::new(),
+        to: "bin/tl".into(),
+        alias: Vec::new(),
+        env: Vec::new(),
+    }]);
+    let mine = root.path().join("bin/tl");
+    fs::write(&mine, "mine").unwrap();
+
+    let (dir, symlinks, _) = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+
+    assert!(symlinks.is_empty());
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+    assert!(dir.join("bin/tl").is_file());
+    assert_eq!(pending_count(&db), 0);
+}
+
+#[tokio::test]
+async fn a_failed_install_leaves_a_directory_it_did_not_create() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, target) = local_tool(root.path(), "1.0", Some(WRONG_BSUM));
+    let dir = root
+        .path()
+        .join("packages")
+        .join(install_dir_name(&target.package));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("kept"), "not from this attempt").unwrap();
+
+    for _ in 0..2 {
+        let error = install_single_package(
+            &ctx,
+            &target,
+            db.clone(),
+            false,
+            false,
+            PortableConfig::default(),
+            InstallMode::Install,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("not created by soar"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.join("kept")).unwrap(),
+            "not from this attempt"
+        );
+        assert!(InstallMarker::read_from_dir(&dir).is_none());
+        assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
+        assert_eq!(pending_count(&db), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_command_keeps_the_portable_setup_of_its_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let mut appimage = [0u8; 809];
+    appimage[..4].copy_from_slice(b"\x7fELF");
+    appimage[8..11].copy_from_slice(b"AI\x02");
+    fs::write(root.path().join("tool"), appimage).unwrap();
+    fs::write(root.path().join("bin/tool"), "mine").unwrap();
+    let data = root.path().join("data");
+    target.portable_home = Some(data.display().to_string());
+
+    let (dir, symlinks, _) = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+
+    assert!(symlinks.is_empty());
+    assert_eq!(
+        fs::read_to_string(root.path().join("bin/tool")).unwrap(),
+        "mine"
+    );
+    assert!(dir.join("tool.home").is_symlink());
+}
+
+#[tokio::test]
+async fn a_blocked_command_fails_a_portable_install_with_no_default_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    target.package.files = Some(vec![soar_db::models::types::PackageFile {
+        source: String::new(),
+        to: "bin/tl".into(),
+        alias: Vec::new(),
+        env: Vec::new(),
+    }]);
+    let mine = root.path().join("bin/tl");
+    fs::write(&mine, "mine").unwrap();
+    target.portable_home = Some(root.path().join("data").display().to_string());
+
+    let error = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.to_string().contains("portable setup"), "{error}");
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
+    assert_eq!(
+        entries(&root.path().join("packages")),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[tokio::test]
+async fn an_install_records_itself_when_its_pending_snapshot_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let dir = root
+        .path()
+        .join("packages")
+        .join(install_dir_name(&target.package));
+    let path = dir.display().to_string();
+    let id = db
+        .with_conn(|conn| {
+            CoreRepository::insert(
+                conn,
+                &soar_db::models::core::NewPackage {
+                    repo_name: "local",
+                    pkg_name: "tool",
+                    version: "1.0",
+                    installed_path: &path,
+                    installed_date: "2026-12-16 00:00:00",
+                    profile: "default",
+                    is_installed: false,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let existing: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into();
+    target.existing_install = Some(existing);
+    db.with_conn(|conn| CoreRepository::delete(conn, id))
+        .unwrap();
+
+    install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+
+    let rows = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].is_installed);
+}
+
+#[tokio::test]
+async fn a_pending_install_finished_by_another_run_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let dir = root
+        .path()
+        .join("packages")
+        .join(install_dir_name(&target.package));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("tool"), "installed").unwrap();
+    let path = dir.display().to_string();
+    db.with_conn(|conn| {
+        CoreRepository::insert(
+            conn,
+            &soar_db::models::core::NewPackage {
+                repo_name: "local",
+                pkg_name: "tool",
+                version: "1.0",
+                installed_path: &path,
+                installed_date: "2026-12-16 00:00:00",
+                profile: "default",
+                is_installed: true,
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let mut snapshot: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into();
+    snapshot.is_installed = false;
+    target.existing_install = Some(snapshot);
+
+    let (installed_dir, _, _) = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(installed_dir, PathBuf::new());
+    assert_eq!(fs::read_to_string(dir.join("tool")).unwrap(), "installed");
+}
+
+#[tokio::test]
+async fn a_pending_record_elsewhere_does_not_clear_a_foreign_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let db = DieselDatabase::open_core(root.path().join("soar.db")).unwrap();
+    let (ctx, mut target) = local_tool(root.path(), "1.0", None);
+    let dir = root
+        .path()
+        .join("packages")
+        .join(install_dir_name(&target.package));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("kept"), "not from soar").unwrap();
+    let elsewhere = root.path().join("old-packages/tool").display().to_string();
+    db.with_conn(|conn| {
+        CoreRepository::insert(
+            conn,
+            &soar_db::models::core::NewPackage {
+                repo_name: "local",
+                pkg_name: "tool",
+                version: "1.0",
+                installed_path: &elsewhere,
+                installed_date: "2026-12-16 00:00:00",
+                profile: "default",
+                is_installed: false,
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let existing: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .pop()
+        .unwrap()
+        .into();
+    target.existing_install = Some(existing);
+
+    let error = install_single_package(
+        &ctx,
+        &target,
+        db.clone(),
+        false,
+        false,
+        PortableConfig::default(),
+        InstallMode::Install,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.to_string().contains("not created by soar"), "{error}");
+    assert_eq!(
+        fs::read_to_string(dir.join("kept")).unwrap(),
+        "not from soar"
+    );
 }
