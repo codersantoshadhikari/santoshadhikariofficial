@@ -527,6 +527,81 @@ fn a_recorded_feed_compares_the_retained_build_by_checksum() {
     ));
 }
 
+#[test]
+fn a_feed_update_keeps_the_family_and_takes_the_release_tag_as_version() {
+    use std::fs;
+
+    let Some(ctx) =
+        update_fixture("a_feed_update_keeps_the_family_and_takes_the_release_tag_as_version")
+    else {
+        return;
+    };
+    let db = ctx.diesel_core_db().unwrap();
+    let id = add(&ctx, "local", "127.0.0.1:8000.app", "0.11.4", None);
+    let source: InstalledPackage = db
+        .with_conn(|conn| CoreRepository::find_by_id_with_portable(conn, id as i32))
+        .unwrap()
+        .unwrap()
+        .into();
+    fs::create_dir_all(&source.installed_path).unwrap();
+    fs::write(Path::new(&source.installed_path).join("tool"), "0.11.4").unwrap();
+    fs::write("published", "0.13.0").unwrap();
+    let target = zsync::ZsyncTarget {
+        filename: Some("tool-linux-x86_64.appimage".into()),
+        urls: vec!["tool-linux-x86_64.appimage".into()],
+        sha1: Some(zsync::file_sha1("published").unwrap()),
+        length: 6,
+        mtime: Some("Wed, 09 Dec 2026 12:00:00 GMT".into()),
+    };
+
+    let FeedOutcome::Update(update) = plan_feed_update(
+        &source,
+        &ctx,
+        "https://github.com/org/tool/releases/download/v0.13.0/tool-linux-x86_64.appimage.zsync"
+            .into(),
+        target,
+    )
+    .unwrap() else {
+        panic!("the changed feed was ignored")
+    };
+
+    assert_eq!(
+        update.target.package.pkg_family.as_deref(),
+        Some("127.0.0.1:8000.app")
+    );
+    assert_eq!(update.target.package.version, "0.13.0");
+    assert_eq!(update.target.existing_install.unwrap().id, source.id);
+}
+
+#[tokio::test]
+async fn a_release_update_keeps_the_family_of_the_install() {
+    let Some(ctx) = update_fixture("a_release_update_keeps_the_family_of_the_install") else {
+        return;
+    };
+    let port = crate::test_http::serve_response(true, |port| {
+        let url = format!("http://127.0.0.1:{port}/org/tool/releases/download/v2/tool");
+        serde_json::to_vec(&serde_json::json!([{
+            "tag_name":"v2", "published_at":"2026-01-01T00:00:00Z",
+            "assets":[{"name":"tool","size":1,"browser_download_url":url}]
+        }]))
+        .unwrap()
+    });
+    let url = format!("http://127.0.0.1:{port}/org/tool/releases/download/v1/tool");
+    let id = add(&ctx, "local", "example.app", "1", None);
+    ctx.diesel_core_db()
+        .unwrap()
+        .with_conn(|conn| CoreRepository::set_install_source(conn, id as i32, Some(&url), None))
+        .unwrap();
+
+    let targets = targets(&ctx, "tool").await;
+
+    assert_eq!(
+        targets[0].package.pkg_family.as_deref(),
+        Some("example.app")
+    );
+    assert_eq!(targets[0].existing_install.as_ref().unwrap().id, id);
+}
+
 #[tokio::test]
 async fn an_unpublished_install_cannot_update_to_another_family() {
     let Some(ctx) = update_fixture("an_unpublished_install_cannot_update_to_another_family") else {
@@ -568,6 +643,85 @@ async fn an_unpublished_install_cannot_update_to_another_family() {
     let target = &plan.updates[0].target;
     assert_eq!(target.existing_install.as_ref().unwrap().id, a);
     assert_eq!(target.package.pkg_family.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn a_named_update_skips_a_pinned_package_and_says_how_to_move_it() {
+    let Some(ctx) = update_fixture("a_named_update_skips_a_pinned_package_and_says_how_to_move_it")
+    else {
+        return;
+    };
+    let events = std::sync::Arc::new(soar_events::CollectorSink::default());
+    let ctx = SoarContext::new(ctx.config().clone(), events.clone());
+    let id = add(&ctx, "main", "a", "1", None);
+    let db = ctx.diesel_core_db().unwrap();
+    db.with_conn(|conn| CoreRepository::set_pinned(conn, id as i32, true))
+        .unwrap();
+
+    assert!(targets(&ctx, "tool").await.is_empty());
+    assert!(targets(&ctx, "a/tool:main").await.is_empty());
+    assert!(check_updates(&ctx, None).await.unwrap().updates.is_empty());
+    let pinned = events
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SoarEvent::UpdateCheck {
+                    status: UpdateCheckStatus::Skipped { reason },
+                    ..
+                } if reason == "pinned"
+            )
+        })
+        .count();
+    assert_eq!(pinned, 2);
+
+    let pkg: InstalledPackage = db
+        .with_conn(|conn| {
+            CoreRepository::list_filtered(conn, None, None, None, None, None, None, None, None)
+        })
+        .unwrap()
+        .remove(0)
+        .into();
+    let hint = |stav: &str| {
+        std::fs::write("packages.stav", stav).unwrap();
+        pinned_hint(&pkg, &declared_here().unwrap())
+    };
+    let keep = "`soar install a/tool:main --keep`";
+    assert!(hint("packages = []\n").contains(keep));
+    assert!(
+        hint("package tool {\n url = \"https://example.invalid/tool\"\n pinned = true\n}\n")
+            .contains(keep)
+    );
+    assert!(hint("package tool {\n version = \"1\"\n repo = \"other\"\n}\n").contains(keep));
+    assert!(hint("package tool {\n version = \"2\"\n}\n").contains(keep));
+    let locked = |version: &str| {
+        let declarations = Declarations {
+            path: "packages.stav".into(),
+            packages: vec![ResolvedPackage {
+                pinned: true,
+                locked: Some(Locked {
+                    version: version.to_owned(),
+                    repo: None,
+                    pkg_id: None,
+                    family: None,
+                    url: None,
+                    bsum: None,
+                    layout: None,
+                }),
+                name: "tool".to_owned(),
+                ..Default::default()
+            }],
+        };
+        pinned_hint(&pkg, &declarations)
+    };
+    assert!(locked("2").contains(keep));
+    assert!(locked("1").contains("`soar apply`"));
+    let declared = hint("package tool {\n version = \"1\"\n}\n");
+    assert!(
+        declared.contains("packages.stav") && declared.contains("`soar apply`"),
+        "{declared}"
+    );
 }
 
 #[tokio::test]
@@ -970,4 +1124,23 @@ async fn an_install_that_replaced_itself_is_not_updated() {
     assert!(targets(&ctx, "tool").await.is_empty());
     let plan = check_updates(&ctx, None).await.unwrap();
     assert!(plan.updates.is_empty());
+}
+
+#[tokio::test]
+async fn a_named_package_that_is_not_installed_is_reported() {
+    let Some(ctx) = update_fixture("a_named_package_that_is_not_installed_is_reported") else {
+        return;
+    };
+    add(&ctx, "main", "a", "10", None);
+    let named = [
+        "tool".to_owned(),
+        "nosuchpkg".to_owned(),
+        "https://example.invalid/none".to_owned(),
+    ];
+    let plan = check_updates(&ctx, Some(&named)).await.unwrap();
+    assert!(plan.updates.is_empty());
+    assert_eq!(
+        plan.not_installed,
+        ["nosuchpkg", "https://example.invalid/none"]
+    );
 }

@@ -2401,3 +2401,93 @@ async fn verifying_an_install_of_the_declared_url_keeps_its_family() {
     assert_eq!(target(&diff.to_update).pkg_family.as_deref(), Some(legacy));
     assert_eq!(target(&diff.to_update).bsum.as_deref(), Some("aa"));
 }
+
+#[tokio::test]
+async fn keeping_versions_of_a_pkg_id_installs_only_the_newest_release() {
+    use crate::{
+        install::resolve_packages,
+        types::{InstallOptions, ResolveResult},
+    };
+
+    let fx = fixture(&[
+        entry("1.0", "aa", "foo"),
+        entry("2.0", "bb", "foo"),
+        entry("3.0", "cc", "foo"),
+    ]);
+    installed(&fx, REPO, "1.0", "aa", None);
+    let keep = InstallOptions {
+        keep: true,
+        ..Default::default()
+    };
+
+    let results = resolve_packages(&fx.ctx, &["#foo".to_owned()], &keep)
+        .await
+        .unwrap();
+    let [ResolveResult::Resolved(targets)] = results.as_slice() else {
+        panic!("#foo did not resolve");
+    };
+    let versions: Vec<&str> = targets.iter().map(|t| t.package.version.as_str()).collect();
+    assert_eq!(versions, ["3.0"]);
+    assert!(targets[0].keep_others);
+}
+
+#[tokio::test]
+async fn the_removed_all_selector_installs_nothing() {
+    use crate::{install::resolve_packages, types::InstallOptions};
+
+    let fx = fixture(&[entry("1.0", "aa", "foo")]);
+
+    let err = resolve_packages(&fx.ctx, &["foo#all".to_owned()], &InstallOptions::default())
+        .await
+        .err()
+        .expect("foo#all resolved");
+    assert!(
+        err.to_string().contains("#all selector was removed"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_family_is_not_installed_by_another_family_of_its_version() {
+    use crate::{
+        install::resolve_packages,
+        types::{InstallOptions, ResolveResult},
+    };
+
+    let in_family = |family: &str, bsum: &str| {
+        entry("2.0", bsum, "foo").replace(
+            r#""pkg_id":"foo""#,
+            &format!(r#""pkg_id":"foo","pkg_family":"{family}""#),
+        )
+    };
+    let fx = fixture(&[in_family("a", "aa"), in_family("b", "bb")]);
+    fx.ctx
+        .diesel_core_db()
+        .unwrap()
+        .with_conn(|conn| {
+            CoreRepository::insert(
+                conn,
+                &NewPackage {
+                    repo_name: REPO,
+                    pkg_id: Some("foo"),
+                    pkg_name: "foo",
+                    pkg_family: Some("a"),
+                    version: "2.0",
+                    installed_path: "/packages/foo",
+                    installed_date: "2026-12-12 00:00:00",
+                    profile: "default",
+                    is_installed: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+    let results = resolve_packages(&fx.ctx, &["b/foo".to_owned()], &InstallOptions::default())
+        .await
+        .unwrap();
+    let [ResolveResult::Resolved(targets)] = results.as_slice() else {
+        panic!("b/foo did not resolve to an install");
+    };
+    assert_eq!(targets[0].package.pkg_family.as_deref(), Some("b"));
+}

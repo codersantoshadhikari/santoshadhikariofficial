@@ -66,6 +66,21 @@ pub static PROGRESS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(true)
 /// Whether `--json` was passed, so output is machine readable.
 pub static JSON: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
 
+/// Whether output may carry ANSI colors.
+pub fn color_enabled() -> bool {
+    *COLOR.read().unwrap()
+}
+
+/// Whether to print colors, given the `NO_COLOR` variable and whether stdout
+/// and stderr are both terminals.
+///
+/// Any non-empty `NO_COLOR` turns colors off, as <https://no-color.org> asks.
+/// A line is formatted before the stream it goes to is chosen, so a pipe or
+/// file on either stream turns colors off for both.
+pub fn wants_color(no_color: Option<&std::ffi::OsStr>, terminals: bool) -> bool {
+    no_color.is_none_or(|value| value.is_empty()) && terminals
+}
+
 pub fn progress_enabled() -> bool {
     *PROGRESS.read().unwrap()
 }
@@ -102,6 +117,27 @@ fn read_answer(input: &mut impl BufRead) -> SoarResult<String> {
     Ok(response.trim().to_owned())
 }
 
+/// Fails with `summary` when any package the user named failed or was not
+/// found.
+///
+/// A command handles every package it can before it calls this, so one bad
+/// package does not stop the others, and the exit status still shows that the
+/// command fell short.
+pub fn check_requested(summary: &str, failed: usize, not_found: usize) -> SoarResult<()> {
+    let problems: Vec<String> = [(failed, "failed"), (not_found, "not found")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(SoarError::Custom(format!(
+        "{summary}: {}",
+        problems.join(", ")
+    )))
+}
+
 /// Whether `answer` is an explicit yes. Anything else, an empty answer
 /// included, is a no.
 pub fn is_yes(answer: &str) -> bool {
@@ -112,8 +148,7 @@ pub struct Colored<T: Display>(pub Color, pub T);
 
 impl<T: Display> Display for Colored<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let color = COLOR.read().unwrap();
-        if *color {
+        if color_enabled() {
             write!(f, "{}", self.0.prefix())?;
             self.1.fmt(f)?;
             write!(f, "{}", self.0.suffix())

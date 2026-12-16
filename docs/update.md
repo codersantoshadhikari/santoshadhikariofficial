@@ -124,6 +124,17 @@ and check which project you want. Use `soar install --show tool` to select
 the intended variant. A `family/name` query cannot select an installed
 record with no family.
 
+Some packages use a commit hash as their version. Commit hashes have no
+order, so Soar compares the dates that the repository publishes for the
+builds. The build with the later date is newer, and a build without a date
+is older than a build with a date. Soar never offers an older build as an
+update while the repository still lists the installed build. Soar does not
+keep the date of an installed build, so an installed build that the
+repository no longer lists counts as a build without a date. If neither
+build has a date, Soar treats a build with a different checksum as an
+update. `soar install` and `soar download` use the same
+dates to pick the newest build.
+
 ### Packages Installed From a URL
 
 A package installed from a URL records where it came from, so it can be checked
@@ -164,6 +175,16 @@ Soar decides what to update to in this order.
 
 A feed that cannot be resolved at all, because the tag it names was deleted,
 falls through to the release source rather than leaving the package stuck.
+
+The update keeps the name and family that the package was installed under, even
+when the feed or the release is on another host. It replaces the installed
+release. With `--keep`, the installed release stays when the new version is a
+different one. An update from the release source takes the
+release tag as its version, without a leading `v`. An update from the feed does
+the same when the new artifact is an asset of a forge release with a tag such
+as `v1.2.3`. Otherwise it takes the version in the artifact's filename, or else
+the build date of the artifact, such as `20261209`. When the feed gives
+neither, the installed version stays.
 
 ::: tip
 Checking a release uses the forge's API, which is rate limited. GitHub's limit
@@ -250,6 +271,28 @@ Soar does not update a package whose files changed after Soar installed it,
 such as an AppImage that updated itself. An update could put an older build
 over the newer one. Soar shows a warning instead. See
 [Modified Packages](./health.md#modified-packages).
+
+### Pinned Packages
+
+A package installed with a version, such as `soar install bat@0.26.1`, is
+pinned. A version written in `soar.stav` pins a repository package too.
+`soar update` skips a pinned package, also when you name it, and also with
+`--keep`. When you name it, Soar shows a warning that tells you how to get
+a newer version:
+
+```sh
+soar update bat
+# [WARN] bat: pinned to 0.26.1, not updating it. Run `soar install bat:soarpkgs --keep` to install the newest version beside it.
+```
+
+`soar install bat:soarpkgs --keep` installs the newest version beside the
+pinned one and makes it active. The pinned version stays installed, and
+[`soar use bat`](./use.md) switches back to it. Later updates of `bat`
+update the active version. If the newest version is already installed, the
+install skips it. Run `soar use bat` to switch to it instead.
+
+When the version comes from `soar.stav`, the warning names that file instead.
+Write the new version there and run `soar apply`.
 
 ### Batch Updates
 
@@ -338,6 +381,14 @@ soar add bat:soarpkgs
 # Future updates use 'soarpkgs'
 soar update bat
 ```
+
+## Exit Status
+
+Soar updates every package that it can. If an update fails, or a package
+named on the command line is not installed, soar exits with status 1 after it
+handles the other packages. This also applies to `soar update --check`. A
+package that is already up to date is not a failure. See
+[Exit Status](./cli-reference.md#exit-status).
 
 ## Troubleshooting
 

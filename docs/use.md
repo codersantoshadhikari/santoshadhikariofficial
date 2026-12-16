@@ -144,6 +144,10 @@ All binaries listed in the package's `provides` field:
 # ... and more
 ```
 
+### Desktop entries and icons
+
+Soar removes the desktop entries and icons of the other variants and links those of the selected variant. A variant from a repository gets them only when desktop integration is on for that repository. A variant installed from a URL or a local file gets back the ones it had at install. Soar does not remove the entries and icons that a package keeps in a subdirectory. Such a link stays until the selected variant links a file with the same name.
+
 ::: warning Switching affects every provided binary
 Switching a package affects ALL binaries it provides. If you switch `coreutils`, you switch `cat`, `ls`, `chmod`, and all other core utilities simultaneously.
 :::
@@ -201,14 +205,13 @@ soar remove --all python
 
 ### Must be installed first
 
-You can only switch between installed variants. If no variants are installed:
+You can only switch between installed variants. If no variants are installed,
+the command shows an error and exits with status 1:
 
 ```sh
 $ soar use python
-Package is not installed
+  × package python is not installed
 ```
-
-The command displays this message and exits gracefully with no error code.
 
 ### No automatic rollback
 
@@ -285,7 +288,7 @@ If you do not see any variants when running `soar use`:
 
 ```sh
 $ soar use python
-Package is not installed
+  × package python is not installed
 ```
 
 Install at least one variant of the package first:
