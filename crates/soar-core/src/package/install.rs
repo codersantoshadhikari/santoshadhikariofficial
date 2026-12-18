@@ -28,6 +28,7 @@ use soar_dl::{
     xattr::{can_resume, read_usable_resume},
 };
 use soar_events::{BuildStage, EventSinkHandle, InstallStage, OperationId, SoarEvent};
+use soar_package::app_entries;
 use soar_utils::{
     hash::{calculate_checksum, hash_string},
     path::{is_safe_component, is_same_path},
@@ -766,6 +767,16 @@ pub struct PackageInstaller {
     op_id: OperationId,
     profile: String,
     desktop_integration: Option<bool>,
+    arch_exempt: bool,
+}
+
+/// Whether two package ids or families are the same, as the core database
+/// compares them: ASCII case aside, and none matches only none.
+fn same_key(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// A zsync feed and the installed copy to rebuild the new artifact from.
@@ -810,6 +821,13 @@ pub struct InstallTarget {
     /// Whether the install gets desktop entries and icons, when the request
     /// says so.
     pub desktop_integration: Option<bool>,
+    /// Whether to check that the package is built for a machine this system
+    /// runs. `None` keeps the setting of the install it replaces. An
+    /// exemption is recorded, so later installs of the package keep it.
+    pub arch_check: Option<bool>,
+    /// Skip the arch check for this install alone, as for a recipe, which
+    /// names the machine of each artifact it installs.
+    pub skip_arch_check: bool,
 }
 
 impl InstallTarget {
@@ -821,6 +839,36 @@ impl InstallTarget {
                 .as_ref()
                 .and_then(|e| e.desktop_integration)
         })
+    }
+
+    /// The completed install of the same package, by repository, name, id and
+    /// family, that this install replaces.
+    pub fn replaced_package(&self) -> Option<&crate::database::models::InstalledPackage> {
+        self.existing_install.as_ref().filter(|e| {
+            e.is_installed
+                && e.repo_name == self.package.repo_name
+                && e.pkg_name.eq_ignore_ascii_case(&self.package.pkg_name)
+                && same_key(e.pkg_id.as_deref(), self.package.pkg_id.as_deref())
+                && same_key(e.pkg_family.as_deref(), self.package.pkg_family.as_deref())
+        })
+    }
+
+    /// Whether the install is exempt from the arch check, by its own setting
+    /// or by that of the install of the same package it replaces.
+    pub fn arch_exempt(&self) -> bool {
+        match self.arch_check {
+            Some(check) => !check,
+            None => {
+                self.replaced_package()
+                    .is_some_and(|e| e.arch_check == Some(false))
+            }
+        }
+    }
+
+    /// Whether the install skips the check that it is built for a machine
+    /// this system runs.
+    pub fn skips_arch_check(&self) -> bool {
+        self.skip_arch_check || self.arch_exempt()
     }
 
     /// Check the grants of a post-install hook before replacing files or
@@ -945,6 +993,7 @@ impl PackageInstaller {
                 update_info: None,
                 file_stamps: None,
                 desktop_integration: None,
+                arch_check: None,
             };
 
             db.with_conn(|conn| CoreRepository::insert(conn, &new_package))?;
@@ -970,6 +1019,7 @@ impl PackageInstaller {
             op_id,
             profile,
             desktop_integration: target.desktop_integration(),
+            arch_exempt: target.arch_exempt(),
         })
     }
 
@@ -1772,6 +1822,7 @@ impl PackageInstaller {
                 &installed_path,
                 &self.profile,
                 self.desktop_integration,
+                self.arch_exempt.then_some(false),
             )
         })?;
 
@@ -1853,7 +1904,8 @@ impl PackageInstaller {
         }
 
         if !unlinked {
-            let mut others = self.db.with_conn(|conn| {
+            let (mut others, was_linked) = self.db.with_conn(|conn| {
+                let was_linked = CoreRepository::linked_paths(conn, pkg_name)?;
                 CoreRepository::unlink_others(
                     conn,
                     pkg_name,
@@ -1862,6 +1914,7 @@ impl PackageInstaller {
                     self.package.pkg_family.as_deref(),
                     version,
                 )
+                .map(|others| (others, was_linked))
             })?;
 
             if !others.is_empty()
@@ -1877,6 +1930,18 @@ impl PackageInstaller {
             }
             // This install's links are already in place, so only what still
             // points into another install is left to remove.
+            // An entry that the app wrote for itself runs the install it
+            // was started from, and this install takes over from the linked
+            // one. That can be a build of the same version, which stays
+            // linked until cleanup removes it. An entry of a kept install
+            // that was not linked stays.
+            if let Ok(desktop_dir) = self.config.get_desktop_path() {
+                for path in was_linked.iter().map(Path::new) {
+                    if path != self.install_dir {
+                        app_entries::move_between(&desktop_dir, path, &self.install_dir);
+                    }
+                }
+            }
             for path in others {
                 let path = PathBuf::from(path);
                 if path != self.install_dir {

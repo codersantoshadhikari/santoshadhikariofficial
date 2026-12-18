@@ -11,13 +11,14 @@ use std::{
     io::{BufReader, BufWriter, ErrorKind, Write},
     path::{Component, Path, PathBuf},
     sync::LazyLock,
+    time::SystemTime,
 };
 
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use regex::Regex;
 use soar_config::config::get_config;
 use soar_utils::{
-    fs::{create_symlink, walk_dir},
+    fs::{create_symlink, refresh_icon_theme, walk_dir},
     path::{icons_dir, is_safe_component},
 };
 use tracing::{debug, trace, warn};
@@ -126,6 +127,21 @@ fn may_replace_icon_link(link: &Path, source: &Path, install_dir: &Path, pkg_nam
                 .to_str()
                 .and_then(|name| name.strip_prefix(pkg_name))
                 .is_some_and(|rest| rest.starts_with('-')))
+}
+
+/// Links an icon as [`symlink_icon_with_mode`] does, and sets `changed`
+/// when the icon theme may have changed. A failure counts, since replacing
+/// a link removes the old one first.
+pub(crate) fn link_icon(
+    install_dir: &Path,
+    real_path: &Path,
+    pkg_name: &str,
+    system_mode: bool,
+    changed: &mut bool,
+) -> Result<Option<PathBuf>> {
+    let linked = symlink_icon_with_mode(install_dir, real_path, pkg_name, system_mode);
+    *changed |= linked.as_ref().map_or(true, Option::is_some);
+    linked
 }
 
 /// Links an icon of a package into the icons directory.
@@ -710,12 +726,15 @@ fn setup_portable_dir_with_config<P: AsRef<Path>, T: PackageExt>(
     // one the family has to stand in, or two packages sharing a name would
     // share a portable directory. Neither is trusted to be a single path
     // component: both come from metadata, and one holding `..` would put the
-    // directory outside the portable root.
-    let portable_dir_base = config.get_portable_dirs()?.join(portable_dir_name(
-        package.pkg_name(),
-        package.pkg_id(),
-        package.pkg_family(),
-    ));
+    // directory outside the portable root. The root can name an unset
+    // variable, so it is resolved only for an option that uses it.
+    let portable_dir_base = || -> Result<PathBuf> {
+        Ok(config.get_portable_dirs()?.join(portable_dir_name(
+            package.pkg_name(),
+            package.pkg_id(),
+            package.pkg_family(),
+        )))
+    };
     let bin_path = bin_path.as_ref();
 
     let pkg_name = package.pkg_name();
@@ -749,11 +768,11 @@ fn setup_portable_dir_with_config<P: AsRef<Path>, T: PackageExt>(
     ] {
         if let Some(val) = opt {
             let base = if val.is_empty() {
-                &portable_dir_base
+                portable_dir_base()?
             } else {
-                Path::new(val)
+                PathBuf::from(val)
             };
-            links.create(base, target, pkg_name, kind)?;
+            links.create(&base, target, pkg_name, kind)?;
         }
     }
 
@@ -813,6 +832,23 @@ pub async fn integrate_package<P: AsRef<Path>, T: PackageExt>(
     .await?
     .keep();
     Ok(())
+}
+
+/// Refreshes the icon theme when dropped, if an icon was linked, so an error
+/// after the link does not leave the theme stale. It keeps the mtime of the
+/// theme from before any link, which creating a size directory resets.
+struct IconThemeRefresh {
+    theme_dir: PathBuf,
+    before: Option<SystemTime>,
+    linked_icon: bool,
+}
+
+impl Drop for IconThemeRefresh {
+    fn drop(&mut self) {
+        if self.linked_icon {
+            refresh_icon_theme(&self.theme_dir, self.before);
+        }
+    }
 }
 
 /// Like [`integrate_package`], but keep the portable links reversible until
@@ -888,9 +924,23 @@ pub async fn integrate_pending_package<P: AsRef<Path>, T: PackageExt>(
         walk_dir(install_dir, &mut collect_action)?;
     }
 
+    let theme_dir = config.get_icons_path();
+    let mut refresh = IconThemeRefresh {
+        before: fs::metadata(&theme_dir).and_then(|m| m.modified()).ok(),
+        theme_dir,
+        linked_icon: false,
+    };
     let mut icon_stems: HashSet<String> = HashSet::new();
     for path in &icon_paths {
-        if symlink_icon_with_mode(install_dir, path, pkg_name, system_mode)?.is_some() {
+        if link_icon(
+            install_dir,
+            path,
+            pkg_name,
+            system_mode,
+            &mut refresh.linked_icon,
+        )?
+        .is_some()
+        {
             icon_stems.insert(
                 path.file_stem()
                     .unwrap_or_default()
@@ -942,6 +992,7 @@ pub async fn integrate_pending_package<P: AsRef<Path>, T: PackageExt>(
                     pkg_icon_name,
                     has_desktop,
                     config,
+                    &mut refresh.linked_icon,
                 )
                 .await
                 {
@@ -991,6 +1042,7 @@ pub async fn integrate_pending_package<P: AsRef<Path>, T: PackageExt>(
                 pkg_icon_name,
                 has_desktop,
                 config,
+                &mut refresh.linked_icon,
             )
             .await
             {

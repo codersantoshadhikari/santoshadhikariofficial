@@ -31,6 +31,7 @@ use soar_db::{
     },
 };
 use soar_events::{RemoveStage, SoarEvent};
+use soar_package::app_entries;
 use tracing::{debug, warn};
 
 use crate::{
@@ -438,7 +439,8 @@ pub async fn execute_apply(
                 Err(err) => Err(err),
             };
             match removal {
-                Ok(()) => {
+                Ok(app_entries) => {
+                    app_entries::remove(&app_entries);
                     ctx.events().emit(SoarEvent::Removing {
                         op_id,
                         pkg_name: pkg.pkg_name.clone(),
@@ -1364,6 +1366,8 @@ pub(crate) fn create_install_target(
         sandbox: resolved.sandbox.clone(),
         arch_map: resolved.arch_map.clone(),
         desktop_integration: resolved.desktop_integration,
+        arch_check: resolved.arch_check,
+        skip_arch_check: false,
     }
 }
 
@@ -1402,6 +1406,8 @@ fn create_url_install_target(
         sandbox: resolved.sandbox.clone(),
         arch_map: resolved.arch_map.clone(),
         desktop_integration: resolved.desktop_integration,
+        arch_check: resolved.arch_check,
+        skip_arch_check: false,
     }
 }
 
